@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
+import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -517,7 +520,9 @@ async def test_single_trace_400_dropped_after_accept(
     assert any(_tid(2) in r.getMessage() and "400" in r.getMessage() for r in caplog.records)
 
 
-async def test_drop_uses_accepts_from_earlier_sub_batch(db: Path, rec: Recorder) -> None:
+async def test_refusal_after_earlier_accept_is_not_dropped_without_later_accept(
+    db: Path, rec: Recorder
+) -> None:
     await _roots(2)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -529,19 +534,283 @@ async def test_drop_uses_accepts_from_earlier_sub_batch(db: Path, rec: Recorder)
     result = await send_traces(URL)
     assert rec.sizes() == [2, 1, 1]
     assert result.sent == 1
-    assert result.dropped == 1
-    assert result.cursor == (await _root_seqs())[1]
+    assert result.dropped == 0
+    assert result.cursor == (await _root_seqs())[0]
+    assert result.caught_up is False
+    assert result.error == "HTTP 413"
 
 
-async def test_400_before_any_accept_stops_without_dropping(db: Path, rec: Recorder) -> None:
+async def test_all_refused_from_start_drops_nothing(db: Path, rec: Recorder) -> None:
     await _roots(3)
     rec.handler = lambda request: httpx.Response(400)
     result = await send_traces(URL)
+    assert rec.sizes() == [3, 1, 2, 1, 1]
     assert result.dropped == 0
     assert result.sent == 0
     assert result.error is not None
     assert "400" in result.error
     assert result.cursor is None
+    assert result.caught_up is False
+
+
+def _refusing(*tids: str, status: int = 413) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen = {
+            span["traceId"]
+            for rs in body["resourceSpans"]
+            for ss in rs["scopeSpans"]
+            for span in ss["spans"]
+        }
+        return httpx.Response(status if seen & set(tids) else 200)
+
+    return handler
+
+
+async def test_head_of_cursor_413_dropped_once_later_trace_accepted(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(3)
+    rec.handler = _refusing(_tid(1))
+    with caplog.at_level(logging.WARNING, logger="logpose.trace"):
+        result = await send_traces(URL)
+    assert rec.sizes() == [3, 1, 2]
+    assert rec.trace_ids()[-2:] == [_tid(2), _tid(3)]
+    assert result.sent == 2
+    assert result.dropped == 1
+    assert result.error is None
+    assert result.caught_up is True
+    assert result.cursor == (await _root_seqs())[2]
+    drops = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
+    assert len(drops) == 1
+    assert _tid(1) in drops[0] and "413" in drops[0]
+
+
+async def test_head_of_cursor_unencodable_dropped_once_later_trace_accepted(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(3)
+    real = send._request
+
+    def request(spans: list[SpanRecord], version: str) -> dict[str, Any]:
+        if spans[0].trace_id == _tid(1):
+            raise ValueError("cannot encode")
+        return real(spans, version)
+
+    monkeypatch.setattr(send, "_request", request)
+    result = await send_traces(URL)
+    assert rec.trace_ids() == [_tid(2), _tid(3)]
+    assert result.sent == 2
+    assert result.dropped == 1
+    assert result.error is None
+    assert result.caught_up is True
+    assert result.cursor == (await _root_seqs())[2]
+
+
+async def test_ten_refusals_in_a_row_stop_without_dropping(db: Path, rec: Recorder) -> None:
+    await _roots(60)
+    rec.handler = lambda request: httpx.Response(200 if len(rec.requests) == 1 else 400)
+    result = await send_traces(URL, batch_traces=10)
+    assert result.sent == 10
+    assert result.dropped == 0
+    assert result.error is not None and "400" in result.error
+    assert result.caught_up is False
+    assert result.cursor == (await _root_seqs())[9]
+    assert len(rec.requests) == 20
+
+
+async def test_refused_last_trace_kept_until_a_later_trace_is_accepted(
+    db: Path, rec: Recorder
+) -> None:
+    await _roots(3)
+    rec.handler = _refusing(_tid(3), status=400)
+    first = await send_traces(URL)
+    seqs = await _root_seqs()
+    assert first.sent == 2
+    assert first.dropped == 0
+    assert first.cursor == seqs[1]
+    assert first.caught_up is False
+    await _put(_span(_tid(4), _sid(4), start=T0 + 4))
+    second = await send_traces(URL)
+    assert second.sent == 1
+    assert second.dropped == 1
+    assert second.error is None
+    assert second.caught_up is True
+    assert second.cursor == (await _root_seqs())[3]
+
+
+async def test_pending_refusal_not_dropped_when_call_stops_for_other_reason(
+    db: Path, rec: Recorder
+) -> None:
+    await _roots(3)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tids = {s["traceId"] for s in _spans_of(request)}
+        if _tid(1) in tids:
+            return httpx.Response(413)
+        return httpx.Response(401)
+
+    rec.handler = handler
+    result = await send_traces(URL, batch_traces=1)
+    assert result.dropped == 0
+    assert result.error == "HTTP 401"
+    assert result.cursor is None
+
+
+async def test_max_traces_counts_pending_refusals(db: Path, rec: Recorder) -> None:
+    await _roots(3)
+    rec.handler = _refusing(_tid(1))
+    result = await send_traces(URL, batch_traces=1, max_traces=1)
+    assert result.dropped == 0
+    assert result.sent == 0
+    assert result.cursor is None
+    assert result.caught_up is False
+    assert len(rec.requests) == 1
+
+
+def _spans_of(request: httpx.Request) -> list[dict[str, Any]]:
+    body = json.loads(request.content)
+    return [span for rs in body["resourceSpans"] for ss in rs["scopeSpans"] for span in ss["spans"]]
+
+
+# --- store errors, endpoint checks, request bound, cancellation --------------
+
+
+async def test_store_error_mid_call_returns_partial_result(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(3)
+    store = await manager.get_store()
+    real_advance = store.exporter_advance
+    calls = 0
+
+    async def flaky(name: str, token: str, seq: int, expires: int) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return await real_advance(name, token, seq, expires)
+
+    released: list[str] = []
+    real_release = store.exporter_release
+
+    async def release(name: str, token: str) -> None:
+        released.append(name)
+        await real_release(name, token)
+
+    monkeypatch.setattr(store, "exporter_advance", flaky)
+    monkeypatch.setattr(store, "exporter_release", release)
+    result = await send_traces(URL, batch_traces=1)
+    assert result.error == "store error: OperationalError"
+    assert result.sent == 1
+    assert result.cursor == (await _root_seqs())[0]
+    assert result.caught_up is False
+    assert released == ["default"]
+
+
+async def test_store_error_on_claim_returns_result(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(1)
+    store = await manager.get_store()
+
+    async def boom(*args: Any) -> tuple[bool, int | None]:
+        raise LogposeError("store closed")
+
+    monkeypatch.setattr(store, "exporter_claim", boom)
+    result = await send_traces(URL)
+    assert result.error == "store error: LogposeError"
+    assert result.skipped is False
+    assert result.sent == 0
+    assert rec.requests == []
+
+
+async def test_store_error_while_reading_returns_result(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(1)
+    store = await manager.get_store()
+
+    def boom(**kwargs: Any) -> Any:
+        raise sqlite3.DatabaseError("malformed")
+
+    monkeypatch.setattr(store, "read_root_spans", boom)
+    result = await send_traces(URL)
+    assert result.error == "store error: DatabaseError"
+    assert rec.requests == []
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://user:hunter2@collector.test/v1/traces",
+        "https://hunter2@collector.test/v1/traces",
+        "http://:SECRET@collector.test/v1/traces",
+    ],
+)
+async def test_endpoint_with_userinfo_rejected(db: Path, rec: Recorder, endpoint: str) -> None:
+    with pytest.raises(LogposeError, match="headers=") as info:
+        await send_traces(endpoint)
+    assert "hunter2" not in str(info.value)
+    assert "SECRET" not in str(info.value)
+    assert rec.requests == []
+
+
+async def test_endpoint_scheme_case_insensitive(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    result = await send_traces("HTTP://collector.test/v1/traces")
+    assert result.sent == 1
+
+
+async def test_slow_request_bounded_by_request_timeout(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200)
+
+    rec.handler = slow
+    started = time.monotonic()
+    result = await send_traces(URL, request_timeout=0.05)
+    assert time.monotonic() - started < 2
+    assert result.error == "TimeoutError"
+    assert len(rec.requests) == 3
+    assert result.sent == 0
+
+
+async def test_slow_request_bounded_by_deadline(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5)
+        return httpx.Response(200)
+
+    rec.handler = slow
+    started = time.monotonic()
+    result = await send_traces(URL, request_timeout=30, deadline=0.05)
+    assert time.monotonic() - started < 2
+    assert result.sent == 0
+    assert result.error == "deadline reached"
+    assert len(rec.requests) == 1
+
+
+async def test_cancelled_send_releases_lock(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    started = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(30)
+        return httpx.Response(200)
+
+    rec.handler = hang
+    task = asyncio.create_task(send_traces(URL, name="n"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    store = await manager.get_store()
+    assert (await store.exporter_claim("n", "new", 2**62, 0))[0] is True
 
 
 async def test_partial_success_counts_and_advances(
@@ -663,6 +932,7 @@ async def test_trace_larger_than_batch_bytes_still_sent(db: Path, rec: Recorder)
     ("kwargs", "expected"),
     [
         ({"endpoint": "http://collector.test:abc/v1/traces"}, "InvalidURL"),
+        ({"endpoint": "http://[::1/v1/traces"}, "InvalidURL"),
         ({"headers": {"Authorization": "Basic \u2603SECRET"}}, "UnicodeEncodeError"),
     ],
 )

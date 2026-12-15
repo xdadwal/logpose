@@ -19,6 +19,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from logpose.agent import _now_ms
 from logpose.errors import LogposeError
@@ -40,6 +41,7 @@ _ENVELOPE_BYTES = len('{"resourceSpans":[]}')
 _LOGGER = logging.getLogger("logpose.trace")
 _ERROR_BODY = 200
 _LOG_BODY = 500
+_MAX_REFUSED = 10  # refused traces in a row, with none accepted, before stopping
 
 _sleep = asyncio.sleep
 _monotonic = time.monotonic
@@ -101,26 +103,42 @@ async def send_traces(
     ``name``, so the next call continues where this one stopped. A call that finds
     another call for the same ``name`` still running returns ``skipped=True``.
 
+    A single trace the endpoint refuses (``400``/``413`` once split down to one
+    trace) or that cannot be encoded is held back while later traces are sent. It
+    is dropped (counted and logged) only when a later trace in the same call is
+    accepted; otherwise the cursor stays before it and the next call tries again.
+    Ten refused traces in a row stop the call.
+
     Args:
         endpoint: Full ``http://`` or ``https://`` URL (for example ``.../v1/traces``).
+            Credentials in the URL (``user:pass@``) are refused: pass them in
+            ``headers``. Do not put keys in the query string either; ``httpx``
+            logs full request URLs at INFO level.
         headers: Extra request headers (such as ``Authorization``). Never logged.
             ``Content-Type`` is always ``application/json``.
         name: Cursor and lock name, ``[A-Za-z0-9._-]{1,64}``.
         db_path: The database to read, resolved as ``export_traces`` does.
-        max_traces: Most traces to send (or drop) in this call; ``None`` for no limit.
+        max_traces: Most traces to send, drop or hold back in this call; ``None``
+            for no limit.
         batch_traces: Most traces per request.
         batch_bytes: Approximate largest request body; a single larger trace is
             sent alone.
-        request_timeout: Seconds allowed for each request.
-        deadline: Seconds allowed for the whole call; ``None`` for no limit.
+        request_timeout: Seconds allowed for each request, start to finish.
+        deadline: Seconds allowed for the whole call; ``None`` for no limit. A
+            request is also cut off when the deadline passes.
         retry: Retry policy for transient failures.
 
     Raises:
         LogposeError: An invalid argument, or a store that cannot hold spans or
-            export cursors. Network and HTTP failures are reported in the result.
+            export cursors. Network, HTTP and store failures during the send are
+            reported in ``SendResult.error`` instead.
     """
-    if not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://")):
+    if not isinstance(endpoint, str) or not endpoint.lower().startswith(("http://", "https://")):
         raise LogposeError("endpoint must start with http:// or https://.")
+    if "@" in _netloc(endpoint):
+        raise LogposeError(
+            "endpoint must not contain credentials (user:pass@); pass them in headers= instead."
+        )
     if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise LogposeError("name must match [A-Za-z0-9._-]{1,64}.")
     for label, count in (("batch_traces", batch_traces), ("batch_bytes", batch_bytes)):
@@ -132,6 +150,8 @@ async def send_traces(
         raise LogposeError(f"max_traces must be a positive integer or None, got {max_traces!r}.")
     _positive("request_timeout", request_timeout)
     _positive("deadline", deadline)
+
+    import sqlite3
 
     import logpose
     from logpose.store import manager
@@ -153,53 +173,60 @@ async def send_traces(
         ((max(deadline, 60.0) + request_timeout) if deadline is not None else 600.0) * 1000
     )
     token = secrets.token_hex(16)
-    claimed, cursor = await store.exporter_claim(name, token, _now_ms() + ttl_ms, _now_ms())
+    # Store failures once the send has started are reported, not raised.
+    store_errors = (sqlite3.Error, LogposeError)
+    try:
+        claimed, cursor = await store.exporter_claim(name, token, _now_ms() + ttl_ms, _now_ms())
+    except store_errors as exc:
+        _LOGGER.warning("send_traces %r: store error (%s)", name, type(exc).__name__)
+        return SendResult(
+            0, 0, 0, skipped=False, caught_up=False, cursor=None, error=_store_error(exc)
+        )
     if not claimed:
         return SendResult(0, 0, 0, skipped=True, caught_up=False, cursor=cursor, error=None)
 
-    deadline_at = None if deadline is None else _monotonic() + deadline
-    sender: _Sender | None = None
-    exhausted = False
+    sender = _Sender(
+        store,
+        endpoint,
+        request_headers,
+        name,
+        token,
+        ttl_ms,
+        retry,
+        request_timeout,
+        None if deadline is None else _monotonic() + deadline,
+        cursor,
+    )
     try:
         async with _make_client(request_timeout) as client:
-            sender = _Sender(
-                store, client, endpoint, request_headers, name, token, ttl_ms, retry, deadline_at
-            )
-            sender.cursor = cursor
-            while True:
-                done = sender.sent + sender.dropped
-                budget = None if max_traces is None else max_traces - done
-                if budget is not None and budget <= 0:
-                    break
-                if sender.expired():
-                    sender.error = "deadline reached"
-                    break
-                items, exhausted = await _collect(
-                    store,
-                    sender.cursor,
-                    min(batch_traces, budget or batch_traces),
-                    batch_bytes,
-                    version,
-                )
-                if not items or not await sender.deliver(items) or exhausted:
-                    break
+            try:
+                await sender.run(client, max_traces, batch_traces, batch_bytes, version)
+            except store_errors as exc:
+                _LOGGER.warning("send_traces %r: store error (%s)", name, type(exc).__name__)
+                sender.error = _store_error(exc)
     finally:
         try:
-            await store.exporter_release(name, token)
+            # Shielded so a second cancellation cannot leave the lock held until
+            # it expires; a failure here is logged and never replaces the
+            # exception (or result) already on its way out.
+            await asyncio.shield(store.exporter_release(name, token))
         except Exception as exc:
             _LOGGER.warning(
                 "send_traces %r: could not release the lock (%s)", name, type(exc).__name__
             )
-    assert sender is not None
-    return SendResult(
-        sender.sent,
-        sender.rejected,
-        sender.dropped,
-        skipped=False,
-        caught_up=exhausted and sender.error is None,
-        cursor=sender.cursor,
-        error=sender.error,
-    )
+    return sender.result()
+
+
+def _netloc(url: str) -> str:
+    """The URL's authority part; a URL ``urlsplit`` rejects is left for httpx to report."""
+    try:
+        return urlsplit(url).netloc
+    except ValueError:
+        return ""
+
+
+def _store_error(exc: BaseException) -> str:
+    return f"store error: {type(exc).__name__}"
 
 
 def _classify(status: int) -> Literal["ok", "retry", "split", "stop"]:
@@ -258,30 +285,43 @@ class _Item:
 
 
 class _Sender:
-    """Per-call delivery state: POST with retries, split, drop, and commit the cursor."""
+    """Per-call delivery state: POST with retries, split, hold back, drop, commit.
+
+    ``cursor`` is the stored position; ``position`` is the last trace read and
+    handled (accepted, dropped or held back). Refused traces between the two wait
+    in ``pending`` until a later trace is accepted, so the cursor only ever covers
+    a contiguous prefix of accepted or dropped traces.
+    """
+
+    client: httpx.AsyncClient
 
     def __init__(
         self,
         store: Any,
-        client: httpx.AsyncClient,
         endpoint: str,
         headers: dict[str, str],
         name: str,
         token: str,
         ttl_ms: int,
         retry: RetryPolicy,
+        request_timeout: float,
         deadline_at: float | None,
+        cursor: int | None,
     ) -> None:
         self.store = store
-        self.client = client
         self.endpoint = endpoint
         self.headers = headers
         self.name = name
         self.token = token
         self.ttl_ms = ttl_ms
         self.retry = retry
+        self.request_timeout = request_timeout
         self.deadline_at = deadline_at
-        self.cursor: int | None = None
+        self.cursor = cursor
+        self.position = cursor
+        self.pending: list[tuple[_Item, str]] = []
+        self.refusal: str | None = None
+        self.exhausted = False
         self.sent = 0
         self.rejected = 0
         self.dropped = 0
@@ -290,16 +330,59 @@ class _Sender:
     def expired(self) -> bool:
         return self.deadline_at is not None and _monotonic() >= self.deadline_at
 
+    async def run(
+        self,
+        client: httpx.AsyncClient,
+        max_traces: int | None,
+        batch_traces: int,
+        batch_bytes: int,
+        version: str,
+    ) -> None:
+        """Read and deliver batches until a limit, an error or the end of the store."""
+        self.client = client
+        while True:
+            done = self.sent + self.dropped + len(self.pending)
+            budget = None if max_traces is None else max_traces - done
+            if budget is not None and budget <= 0:
+                return
+            if self.expired():
+                self.error = "deadline reached"
+                return
+            items, self.exhausted = await _collect(
+                self.store,
+                self.position,
+                min(batch_traces, budget or batch_traces),
+                batch_bytes,
+                version,
+            )
+            if not items or not await self.deliver(items) or self.exhausted:
+                return
+
+    def result(self) -> SendResult:
+        if self.pending and self.error is None:
+            # Ended (store exhausted or max_traces) with refused traces held back:
+            # nothing was dropped, and the refusal is why the cursor stopped.
+            self.error = self.refusal
+        return SendResult(
+            self.sent,
+            self.rejected,
+            self.dropped,
+            skipped=False,
+            caught_up=self.exhausted and self.error is None,
+            cursor=self.cursor,
+            error=self.error,
+        )
+
     async def deliver(self, items: list[_Item]) -> bool:
         """Send ``items`` in order; False when the call must stop (``error`` is set).
 
-        A 400/413 on several traces splits them in half; the cursor only ever
-        moves over a contiguous prefix of accepted or dropped traces.
+        A 400/413 on several traces splits them in half; a single refused trace is
+        held back (see the class docstring).
         """
         first = items[0]
         if first.request is None:
             reason = f"could not be encoded ({first.failure})"
-            return await self._reject(first, reason, f"trace {first.trace_id} {reason}")
+            return self._refuse(first, reason, f"trace {first.trace_id} {reason}")
         outcome, response = await self._post(items)
         if outcome == "stop" or response is None:
             return False
@@ -310,7 +393,7 @@ class _Sender:
             return await self.deliver(items[:mid]) and await self.deliver(items[mid:])
         body = response.text.strip()[:_LOG_BODY]
         reason = f"HTTP {response.status_code}" + (f": {body}" if body else "")
-        return await self._reject(first, reason, _http_error(response))
+        return self._refuse(first, reason, _http_error(response))
 
     async def _advance(self, seq: int) -> bool:
         if not await self.store.exporter_advance(
@@ -322,8 +405,16 @@ class _Sender:
         return True
 
     async def _accept(self, items: list[_Item], response: httpx.Response) -> bool:
+        """Commit the cursor past ``items`` and drop the refused traces before them."""
         if not await self._advance(items[-1].seq):
             return False
+        for item, reason in self.pending:
+            self.dropped += 1
+            _LOGGER.warning(
+                "send_traces %r: dropped trace %s (%s)", self.name, item.trace_id, reason
+            )
+        self.pending.clear()
+        self.position = items[-1].seq
         self.sent += len(items)
         rejected, message = _partial_success(response)
         if rejected:
@@ -336,18 +427,24 @@ class _Sender:
             )
         return True
 
-    async def _reject(self, item: _Item, reason: str, error: str) -> bool:
-        """Drop a single unsendable trace, or stop if nothing was accepted yet."""
-        if self.sent == 0:
+    def _refuse(self, item: _Item, reason: str, error: str) -> bool:
+        """Hold back a single refused trace; stop after too many in a row."""
+        self.pending.append((item, reason))
+        self.position = item.seq
+        self.refusal = error
+        if len(self.pending) >= _MAX_REFUSED:
             _LOGGER.warning(
-                "send_traces %r: trace %s %s; stopping", self.name, item.trace_id, reason
+                "send_traces %r: %d traces in a row refused (last: %s %s); stopping",
+                self.name,
+                len(self.pending),
+                item.trace_id,
+                reason,
             )
             self.error = error
             return False
-        if not await self._advance(item.seq):
-            return False
-        self.dropped += 1
-        _LOGGER.warning("send_traces %r: dropped trace %s (%s)", self.name, item.trace_id, reason)
+        _LOGGER.debug(
+            "send_traces %r: trace %s refused (%s); held back", self.name, item.trace_id, reason
+        )
         return True
 
     async def _post(
@@ -371,8 +468,19 @@ class _Sender:
                 return "stop", None
             attempt += 1
             retry_after: float | None = None
+            bound = self.request_timeout
+            if self.deadline_at is not None:
+                bound = min(bound, max(self.deadline_at - _monotonic(), 0.0))
             try:
-                response = await self.client.post(self.endpoint, content=body, headers=self.headers)
+                # httpx's timeout applies per phase (connect, each read, ...), so a
+                # server trickling bytes could hold a request open far longer;
+                # wait_for bounds the whole request.
+                response = await asyncio.wait_for(
+                    self.client.post(self.endpoint, content=body, headers=self.headers),
+                    timeout=bound,
+                )
+            except asyncio.TimeoutError:
+                failure = summary = "TimeoutError"
             except (httpx.LocalProtocolError, httpx.UnsupportedProtocol) as exc:
                 return self._fail(type(exc).__name__)
             except httpx.TransportError as exc:
