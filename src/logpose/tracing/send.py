@@ -50,7 +50,9 @@ class SendResult:
     """Outcome of :func:`send_traces`.
 
     Attributes:
-        sent: Traces the endpoint accepted in this call.
+        sent: Traces the endpoint accepted and whose position was committed to the
+            cursor. A 2xx batch whose commit found the lock lost is not counted;
+            it will be sent again.
         rejected_spans: Spans the endpoint reported rejecting in accepted requests.
         dropped: Traces given up on (permanently rejected) and stepped over.
         skipped: Another call for the same ``name`` held the lock; nothing was sent.
@@ -239,7 +241,7 @@ def _partial_success(response: httpx.Response) -> tuple[int, str]:
         return 0, ""
     try:
         rejected = int(partial.get("rejectedSpans") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         rejected = 0
     message = partial.get("errorMessage")
     return max(rejected, 0), message if isinstance(message, str) else ""
@@ -374,16 +376,20 @@ class _Sender:
             except (httpx.LocalProtocolError, httpx.UnsupportedProtocol) as exc:
                 return self._fail(type(exc).__name__)
             except httpx.TransportError as exc:
-                failure = type(exc).__name__
+                failure = summary = type(exc).__name__
             except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError) as exc:
-                # Request could not be built (bad URL, non-ASCII header value, ...).
-                # Only the type name is reported: messages may quote header values.
+                # httpx raises these while building the request, before anything is
+                # sent: InvalidURL for a bad endpoint, UnicodeEncodeError (a
+                # ValueError) or TypeError for a header value it cannot encode. They
+                # are configuration errors, so not retried, and only the type name
+                # is reported because the messages may quote header values.
                 return self._fail(type(exc).__name__)
             else:
                 kind = _classify(response.status_code)
                 if kind != "retry" and kind != "stop":
                     return kind, response
                 failure = _http_error(response)
+                summary = f"HTTP {response.status_code}"
                 if kind == "stop":
                     return self._fail(failure)
                 retry_after = _retry_after(response)
@@ -391,8 +397,21 @@ class _Sender:
                 return self._fail(failure)
             delay = self.retry.delay(attempt, retry_after=retry_after)
             if self.deadline_at is not None and _monotonic() + delay > self.deadline_at:
+                _LOGGER.warning(
+                    "send_traces %r: attempt %d failed (%s); deadline reached before retry",
+                    self.name,
+                    attempt,
+                    summary,
+                )
                 self.error = "deadline reached"
                 return "stop", None
+            _LOGGER.debug(
+                "send_traces %r: attempt %d failed (%s); retrying in %.2fs",
+                self.name,
+                attempt,
+                summary,
+                delay,
+            )
             await _sleep(delay)
 
     def _fail(self, error: str) -> tuple[Literal["stop"], None]:

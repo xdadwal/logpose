@@ -411,12 +411,56 @@ async def test_401_stops_without_retry(db: Path, rec: Recorder, clock: Clock) ->
     assert clock.sleeps == []
 
 
-async def test_error_never_contains_headers(db: Path, rec: Recorder) -> None:
+async def test_error_never_contains_headers(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
     await _roots(1)
     rec.handler = lambda request: httpx.Response(401, text="unauthorized")
-    result = await send_traces(URL, headers={"Authorization": "Basic SECRET"})
+    with caplog.at_level(logging.DEBUG):
+        result = await send_traces(URL, headers={"Authorization": "Basic SECRET"})
     assert result.error is not None
     assert "SECRET" not in result.error
+    assert caplog.records
+    assert "SECRET" not in caplog.text
+
+
+async def test_retried_attempts_logged_at_debug_without_headers(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(1)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("refused SECRET", request=request)
+        if calls == 2:
+            return httpx.Response(503, text="busy SECRET")
+        return httpx.Response(200)
+
+    rec.handler = handler
+    with caplog.at_level(logging.DEBUG, logger="logpose.trace"):
+        result = await send_traces(URL, headers={"Authorization": "Basic SECRET"})
+    assert result.sent == 1
+    debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(debug) == 2
+    assert "ConnectError" in debug[0]
+    assert "HTTP 503" in debug[1]
+    assert all(r.name == "logpose.trace" for r in caplog.records)
+    assert "SECRET" not in caplog.text
+
+
+async def test_deadline_cutting_retry_logged_at_warning(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(503, headers={"Retry-After": "20"})
+    with caplog.at_level(logging.WARNING, logger="logpose.trace"):
+        result = await send_traces(URL, deadline=10)
+    assert result.error == "deadline reached"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("HTTP 503" in m and "deadline" in m for m in warnings)
 
 
 async def test_error_body_truncated_to_200(db: Path, rec: Recorder) -> None:
@@ -513,6 +557,19 @@ async def test_partial_success_counts_and_advances(
     assert result.sent == 2
     assert result.cursor == (await _root_seqs())[-1]
     assert sum("bad attr" in r.getMessage() for r in caplog.records) == 1
+
+
+async def test_partial_success_overflow_ignored(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(
+        200,
+        content=b'{"partialSuccess": {"rejectedSpans": 1e999}}',
+        headers={"Content-Type": "application/json"},
+    )
+    result = await send_traces(URL)
+    assert result.sent == 1
+    assert result.rejected_spans == 0
+    assert result.error is None
 
 
 async def test_partial_success_zero_is_not_logged(
@@ -635,7 +692,10 @@ async def test_release_failure_is_logged_not_raised(
     with caplog.at_level(logging.WARNING, logger="logpose.trace"):
         result = await send_traces(URL)
     assert result.sent == 1
-    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(records) == 1
+    assert records[0].name == "logpose.trace"
+    assert "release failed" not in records[0].getMessage()
 
 
 async def test_release_failure_does_not_mask_exception(
