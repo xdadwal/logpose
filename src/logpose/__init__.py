@@ -124,6 +124,7 @@ from logpose.store.base import SessionHandle
 from logpose.sync import SyncAgent, close_sync, run_sync, stream_sync
 from logpose.tools import ToolDef, discover_tools, tool
 from logpose.tracing.export import ExportResult, export_traces
+from logpose.tracing.send import SendResult, send_traces
 from logpose.tracing.spans import Tracing
 
 __version__ = "0.2.0"
@@ -148,6 +149,8 @@ __all__ = [
     "Tracing",
     "export_traces",
     "ExportResult",
+    "send_traces",
+    "SendResult",
     "ContextInput",
     "ContextPolicy",
     "ContextPreparationError",
