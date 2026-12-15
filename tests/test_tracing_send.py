@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import Callable, Iterator
+import logging
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -79,9 +81,12 @@ async def _put(*spans: SpanRecord) -> None:
 @dataclass
 class Recorder:
     requests: list[dict[str, Any]] = field(default_factory=list)
-    handler: Callable[[httpx.Request], httpx.Response] = lambda request: httpx.Response(
-        200, json={}
+    handler: Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]] = (
+        lambda request: httpx.Response(200, json={})
     )
+
+    def sizes(self) -> list[int]:
+        return [len(r["body"]["resourceSpans"]) for r in self.requests]
 
     def trace_ids(self) -> list[str]:
         return [
@@ -97,7 +102,7 @@ class Recorder:
 def rec(monkeypatch: pytest.MonkeyPatch) -> Recorder:
     recorder = Recorder()
 
-    def handle(request: httpx.Request) -> httpx.Response:
+    async def handle(request: httpx.Request) -> httpx.Response:
         recorder.requests.append(
             {
                 "method": request.method,
@@ -106,13 +111,44 @@ def rec(monkeypatch: pytest.MonkeyPatch) -> Recorder:
                 "body": json.loads(request.content),
             }
         )
-        return recorder.handler(request)
+        response = recorder.handler(request)
+        if inspect.isawaitable(response):
+            response = await response
+        return response
 
     def make_client(timeout: float) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(handle), follow_redirects=False)
 
     monkeypatch.setattr(send, "_make_client", make_client)
     return recorder
+
+
+@dataclass
+class Clock:
+    now: float = 0.0
+    sleeps: list[float] = field(default_factory=list)
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    c = Clock()
+
+    async def fake_sleep(delay: float) -> None:
+        c.sleeps.append(delay)
+        c.now += delay
+
+    monkeypatch.setattr(send, "_sleep", fake_sleep)
+    monkeypatch.setattr(send, "_monotonic", lambda: c.now)
+    return c
+
+
+async def _root_seqs() -> list[int]:
+    store = await manager.get_store()
+    return [seq async for seq, _ in store.read_root_spans()]
+
+
+def _count(request: httpx.Request) -> int:
+    return len(json.loads(request.content)["resourceSpans"])
 
 
 async def _roots(n: int) -> None:
@@ -278,3 +314,412 @@ async def test_lock_released_after_call(db: Path, rec: Recorder) -> None:
     claimed, cursor = await store.exporter_claim("n", "x", 2**62, 0)
     assert claimed is True
     assert cursor == result.cursor
+
+
+# --- failure handling -------------------------------------------------------
+
+
+def _seq_handler(*responses: Callable[[], httpx.Response]) -> Callable[..., httpx.Response]:
+    it = iter(responses)
+    return lambda request: next(it)()
+
+
+async def test_retries_then_succeeds(db: Path, rec: Recorder, clock: Clock) -> None:
+    await _roots(3)
+    rec.handler = _seq_handler(
+        lambda: httpx.Response(503), lambda: httpx.Response(503), lambda: httpx.Response(200)
+    )
+    result = await send_traces(URL)
+    assert result.sent == 3
+    assert result.error is None
+    assert len(clock.sleeps) == 2
+    assert 0.8 <= clock.sleeps[0] <= 1.2
+    assert 1.6 <= clock.sleeps[1] <= 2.4
+
+
+async def test_retry_after_honoured(db: Path, rec: Recorder, clock: Clock) -> None:
+    await _roots(1)
+    rec.handler = _seq_handler(
+        lambda: httpx.Response(429, headers={"Retry-After": "7"}), lambda: httpx.Response(200)
+    )
+    result = await send_traces(URL)
+    assert result.sent == 1
+    assert clock.sleeps[0] == 7
+
+
+async def test_retry_after_http_date_ignored(db: Path, rec: Recorder, clock: Clock) -> None:
+    await _roots(1)
+    rec.handler = _seq_handler(
+        lambda: httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),
+        lambda: httpx.Response(200),
+    )
+    result = await send_traces(URL)
+    assert result.sent == 1
+    assert 0.8 <= clock.sleeps[0] <= 1.2
+
+
+async def test_retries_exhausted_stops_with_error(db: Path, rec: Recorder) -> None:
+    await _roots(2)
+    rec.handler = lambda request: httpx.Response(503, text="busy")
+    result = await send_traces(URL)
+    assert result.error is not None
+    assert "503" in result.error
+    assert result.error == "HTTP 503: busy"
+    assert result.sent == 0
+    assert result.cursor is None
+    assert result.caught_up is False
+    assert len(rec.requests) == 3
+
+
+async def test_transport_error_is_retried(db: Path, rec: Recorder) -> None:
+    await _roots(2)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200)
+
+    rec.handler = handler
+    result = await send_traces(URL)
+    assert result.sent == 2
+    assert result.error is None
+
+
+async def test_transport_error_exhausted_reports_class(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    rec.handler = handler
+    result = await send_traces(URL)
+    assert result.error == "ReadTimeout"
+    assert len(rec.requests) == 3
+
+
+async def test_401_stops_without_retry(db: Path, rec: Recorder, clock: Clock) -> None:
+    await _roots(2)
+    rec.handler = lambda request: httpx.Response(401)
+    result = await send_traces(URL)
+    assert len(rec.requests) == 1
+    assert result.error is not None
+    assert "401" in result.error
+    assert result.cursor is None
+    assert clock.sleeps == []
+
+
+async def test_error_never_contains_headers(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(401, text="unauthorized")
+    result = await send_traces(URL, headers={"Authorization": "Basic SECRET"})
+    assert result.error is not None
+    assert "SECRET" not in result.error
+
+
+async def test_error_body_truncated_to_200(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(403, text="x" * 1000)
+    result = await send_traces(URL)
+    assert result.error == "HTTP 403: " + "x" * 200
+
+
+async def test_413_splits_batch(db: Path, rec: Recorder) -> None:
+    await _roots(4)
+    rec.handler = lambda request: httpx.Response(413 if _count(request) > 1 else 200)
+    result = await send_traces(URL)
+    assert result.sent == 4
+    assert rec.sizes() == [4, 2, 1, 1, 2, 1, 1]
+    assert result.cursor == (await _root_seqs())[-1]
+    assert result.caught_up is True
+
+
+async def test_split_keeps_order_when_later_half_stops(db: Path, rec: Recorder) -> None:
+    await _roots(4)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if _count(request) > 1:
+            return httpx.Response(400)
+        return httpx.Response(401 if len(rec.requests) == 6 else 200)
+
+    rec.handler = handler
+    result = await send_traces(URL)
+    # POSTs: [4]400 [2]400 [1]ok [1]ok [2]400 [1]401
+    assert rec.sizes() == [4, 2, 1, 1, 2, 1]
+    assert result.sent == 2
+    assert result.cursor == (await _root_seqs())[1]
+    assert result.error is not None and "401" in result.error
+
+
+async def test_single_trace_400_dropped_after_accept(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(3)
+    rec.handler = lambda request: httpx.Response(
+        400
+        if json.loads(request.content)["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]
+        == _tid(2)
+        else 200
+    )
+    with caplog.at_level(logging.WARNING, logger="logpose.trace"):
+        result = await send_traces(URL, batch_traces=1)
+    assert result.sent == 2
+    assert result.dropped == 1
+    assert result.error is None
+    assert result.caught_up is True
+    assert result.cursor == (await _root_seqs())[2]
+    assert any(_tid(2) in r.getMessage() and "400" in r.getMessage() for r in caplog.records)
+
+
+async def test_drop_uses_accepts_from_earlier_sub_batch(db: Path, rec: Recorder) -> None:
+    await _roots(2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if _count(request) > 1:
+            return httpx.Response(413)
+        return httpx.Response(413 if len(rec.requests) == 3 else 200)
+
+    rec.handler = handler
+    result = await send_traces(URL)
+    assert rec.sizes() == [2, 1, 1]
+    assert result.sent == 1
+    assert result.dropped == 1
+    assert result.cursor == (await _root_seqs())[1]
+
+
+async def test_400_before_any_accept_stops_without_dropping(db: Path, rec: Recorder) -> None:
+    await _roots(3)
+    rec.handler = lambda request: httpx.Response(400)
+    result = await send_traces(URL)
+    assert result.dropped == 0
+    assert result.sent == 0
+    assert result.error is not None
+    assert "400" in result.error
+    assert result.cursor is None
+
+
+async def test_partial_success_counts_and_advances(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(2)
+    rec.handler = lambda request: httpx.Response(
+        200, json={"partialSuccess": {"rejectedSpans": "3", "errorMessage": "bad attr"}}
+    )
+    with caplog.at_level(logging.WARNING, logger="logpose.trace"):
+        result = await send_traces(URL)
+    assert result.rejected_spans == 3
+    assert result.sent == 2
+    assert result.cursor == (await _root_seqs())[-1]
+    assert sum("bad attr" in r.getMessage() for r in caplog.records) == 1
+
+
+async def test_partial_success_zero_is_not_logged(
+    db: Path, rec: Recorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(200, json={"partialSuccess": {}})
+    with caplog.at_level(logging.WARNING, logger="logpose.trace"):
+        result = await send_traces(URL)
+    assert result.rejected_spans == 0
+    assert caplog.records == []
+
+
+async def test_redirect_not_followed(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(
+        307, headers={"Location": "http://elsewhere.test/v1/traces"}
+    )
+    result = await send_traces(URL)
+    assert all(r["url"] == URL for r in rec.requests)
+    assert len(rec.requests) == 3
+    assert result.error is not None
+    assert "307" in result.error
+
+
+async def test_deadline_stops_cleanly(db: Path, rec: Recorder, clock: Clock) -> None:
+    await _roots(5)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        clock.now += 3
+        return httpx.Response(200)
+
+    rec.handler = handler
+    result = await send_traces(URL, deadline=5, batch_traces=1)
+    assert result.sent == 2
+    assert result.error == "deadline reached"
+    assert result.caught_up is False
+    assert result.cursor == (await _root_seqs())[1]
+
+
+async def test_sleep_never_crosses_deadline(db: Path, rec: Recorder, clock: Clock) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(503, headers={"Retry-After": "20"})
+    result = await send_traces(URL, deadline=10)
+    assert result.error == "deadline reached"
+    assert clock.sleeps == []
+    assert len(rec.requests) == 1
+
+
+async def test_lost_lock_does_not_move_cursor(db: Path, rec: Recorder) -> None:
+    await _roots(3)
+    store = await manager.get_store()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if len(rec.requests) == 2:
+            await store._write(  # type: ignore[attr-defined]
+                [("UPDATE logpose_exporters SET lock_token = 'thief' WHERE name = 'default'", ())]
+            )
+        return httpx.Response(200)
+
+    rec.handler = handler
+    result = await send_traces(URL, batch_traces=1)
+    first = (await _root_seqs())[0]
+    assert result.error == "lock lost"
+    assert result.sent == 1
+    assert result.cursor == first
+    claimed, stored = await store.exporter_claim("default", "x", 2**62, 2**62)
+    assert stored == first
+
+
+async def test_lock_released_after_failure(db: Path, rec: Recorder) -> None:
+    await _roots(1)
+    rec.handler = lambda request: httpx.Response(401)
+    result = await send_traces(URL, name="n")
+    assert result.error is not None
+    store = await manager.get_store()
+    claimed, _ = await store.exporter_claim("n", "new", 2**62, 0)
+    assert claimed is True
+
+
+async def test_trace_larger_than_batch_bytes_still_sent(db: Path, rec: Recorder) -> None:
+    await _roots(3)
+    result = await send_traces(URL, batch_bytes=1)
+    assert rec.sizes() == [1, 1, 1]
+    assert rec.trace_ids() == [_tid(1), _tid(2), _tid(3)]
+    assert result.sent == 3
+    assert result.caught_up is True
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"endpoint": "http://collector.test:abc/v1/traces"}, "InvalidURL"),
+        ({"headers": {"Authorization": "Basic \u2603SECRET"}}, "UnicodeEncodeError"),
+    ],
+)
+async def test_request_build_errors_reported_not_raised(
+    db: Path, rec: Recorder, clock: Clock, kwargs: dict[str, Any], expected: str
+) -> None:
+    await _roots(1)
+    args: dict[str, Any] = {"endpoint": URL, **kwargs}
+    endpoint = args.pop("endpoint")
+    result = await send_traces(endpoint, **args)
+    assert result.error == expected
+    assert result.sent == 0
+    assert clock.sleeps == []
+    assert "SECRET" not in result.error
+
+
+async def test_release_failure_is_logged_not_raised(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _roots(1)
+    store = await manager.get_store()
+
+    async def boom(name: str, token: str) -> None:
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(store, "exporter_release", boom)
+    with caplog.at_level(logging.WARNING, logger="logpose.trace"):
+        result = await send_traces(URL)
+    assert result.sent == 1
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+async def test_release_failure_does_not_mask_exception(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(1)
+    store = await manager.get_store()
+
+    async def boom(name: str, token: str) -> None:
+        raise RuntimeError("release failed")
+
+    def bad_client(timeout: float) -> httpx.AsyncClient:
+        raise KeyError("in flight")
+
+    monkeypatch.setattr(store, "exporter_release", boom)
+    monkeypatch.setattr(send, "_make_client", bad_client)
+    with pytest.raises(KeyError, match="in flight"):
+        await send_traces(URL)
+
+
+async def test_caught_up_when_max_traces_hits_end_exactly(db: Path, rec: Recorder) -> None:
+    await _roots(3)
+    result = await send_traces(URL, max_traces=3)
+    assert result.sent == 3
+    assert result.caught_up is True
+    more = await send_traces(URL, name="b", max_traces=2)
+    assert more.caught_up is False
+
+
+async def test_unencodable_trace_dropped_after_accept(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(3)
+    real = send._request
+
+    def request(spans: list[SpanRecord], version: str) -> dict[str, Any]:
+        if spans[0].trace_id == _tid(2):
+            raise ValueError("cannot encode")
+        return real(spans, version)
+
+    monkeypatch.setattr(send, "_request", request)
+    result = await send_traces(URL)
+    assert rec.trace_ids() == [_tid(1), _tid(3)]
+    assert result.sent == 2
+    assert result.dropped == 1
+    assert result.error is None
+    assert result.cursor == (await _root_seqs())[2]
+
+
+async def test_unencodable_first_trace_stops(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(2)
+
+    def request(spans: list[SpanRecord], version: str) -> dict[str, Any]:
+        raise ValueError("cannot encode")
+
+    monkeypatch.setattr(send, "_request", request)
+    result = await send_traces(URL)
+    assert rec.requests == []
+    assert result.dropped == 0
+    assert result.error is not None
+    assert result.cursor is None
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (200, "ok"),
+        (204, "ok"),
+        (301, "retry"),
+        (307, "retry"),
+        (400, "split"),
+        (401, "stop"),
+        (403, "stop"),
+        (404, "stop"),
+        (408, "retry"),
+        (413, "split"),
+        (422, "stop"),
+        (429, "retry"),
+        (500, "retry"),
+        (503, "retry"),
+        (599, "retry"),
+    ],
+)
+def test_classify(status: int, kind: str) -> None:
+    assert send._classify(status) == kind
