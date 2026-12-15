@@ -2,14 +2,20 @@
 
 Status: approved by the owner, 2026-12-16.
 
-Owner decisions after review: schema v4 migration kept; a single-trace 400/413
-is dropped only when another trace in the same call was accepted, otherwise the
-call stops without moving the cursor.
+Owner decisions after review: schema v4 migration kept (created with
+`IF NOT EXISTS`, so a hand rollback to version 3 can be upgraded again). Revised
+after the final branch review: a single refused trace (400/413 after splitting,
+or one that fails to encode) is held back while later traces are sent, and is
+dropped only when a later trace in the same call is accepted; ten refusals in a
+row with none accepted stop the call; a call that ends with refusals held back
+drops nothing. This replaces the earlier "dropped only if a trace was accepted
+earlier in the call" rule, which let a refused trace at the head of the cursor
+block every later trace, and let one early accept turn a broken endpoint into
+mass drops.
 
 Builder's calls (reviewer, accepted): the lock is renewed per request, not only
-per batch; a trace that fails to encode is logged and dropped like a
-single-trace 400 (same "something accepted first" rule); a skipped call returns
-the stored cursor and `caught_up=False`.
+per batch; a trace that fails to encode follows the same hold-back rule as a
+single-trace 400; a skipped call returns the stored cursor and `caught_up=False`.
 
 ## Intent
 
@@ -194,8 +200,10 @@ Per POST:
 | 2xx with `partialSuccess.rejectedSpans > 0` | accepted; add to `rejected_spans`, log one WARNING with the server's `errorMessage`; commit cursor (retrying does not help per OTLP spec) |
 | 408, 429, 500, 502, 503, 504, connect/read errors, timeouts | retry per `retry`, honouring `Retry-After`; if attempts run out, stop the call with `error` set, cursor stays at the last accepted batch |
 | 413 or 400 on a batch of more than one trace | split the batch in half and send each half (recursively) |
-| 413 or 400 on a single trace, after at least one trace in this call was accepted | that trace is permanently unsendable: count in `dropped`, log a WARNING with its `trace_id` and status, move the cursor past it, continue |
-| 413 or 400 on a single trace, before any trace in this call was accepted | treat as systematic (proxy, size limit, encoding the backend rejects): stop the call with `error` set, cursor unchanged, nothing dropped |
+| 413 or 400 on a single trace (or a trace that fails to encode) | hold it back: do not move the cursor past it, continue with the following traces |
+| a later trace in the same call is accepted while traces are held back | drop the held-back traces before it: count each in `dropped`, log one WARNING each with its `trace_id` and status, move the cursor past them and the accepted batch |
+| 10 refused traces held back in a row, none accepted | stop the call with `error` set to the last refusal; nothing dropped, cursor just before the first held-back trace |
+| call ends any other way (end of store, `max_traces`, deadline, lost lock, other error) with traces held back | nothing dropped; cursor just before the first held-back trace; `caught_up=False`; `error` is the last refusal unless another error stopped the call |
 | 401, 403, 404, other 4xx | stop the call with `error` set (configuration problem; next call will try again); cursor unchanged |
 | other 3xx/5xx | treat as retryable |
 
@@ -207,11 +215,20 @@ Per POST:
   dropped up front); the endpoint decides.
 - `deadline` is checked between requests and also bounds retry sleeps; when it
   passes, the call stops cleanly (`error="deadline reached"`), keeping progress.
+- Each POST is bounded as a whole by `min(request_timeout, time left before the
+  deadline)` (`asyncio.wait_for`); hitting the bound is retried like a transport
+  timeout. A call can therefore overrun `deadline` by at most one request bound.
+- Endpoints with userinfo (`user:pass@`) are refused with `LogposeError`;
+  credentials go in `headers`. The scheme check ignores case.
 - `error` strings carry the status code and a short server message, never
   request headers. Response bodies are truncated to 500 characters when logged.
 - Transport or encoding errors other than HTTP status are logged on the
   `logpose.trace` logger; only argument validation raises `LogposeError`
   (bad URL, bad `name`, non-positive limits, non-span store).
+- Store failures once the send has started (`sqlite3.Error` or `LogposeError`
+  from claim, renew, advance or reads) end the call with
+  `error="store error: <ExceptionType>"` and the counts so far; the lock release
+  is still attempted (shielded from cancellation).
 
 ### Content and privacy
 

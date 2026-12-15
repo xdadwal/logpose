@@ -56,11 +56,15 @@ class SendResult:
             cursor. A 2xx batch whose commit found the lock lost is not counted;
             it will be sent again.
         rejected_spans: Spans the endpoint reported rejecting in accepted requests.
-        dropped: Traces given up on (permanently rejected) and stepped over.
+        dropped: Refused or unencodable traces stepped over because a later trace
+            in the same call was accepted.
         skipped: Another call for the same ``name`` held the lock; nothing was sent.
-        caught_up: Every finished trace up to the end of the store was accepted.
+        caught_up: Every finished trace up to the end of the store was accepted or
+            dropped; ``False`` after a limit, an error, or with refused traces
+            still held back.
         cursor: Stored position after this call (``None`` if nothing was ever sent).
-        error: Why the call stopped early, or ``None``.
+        error: Why the call stopped early (including the last refusal when refused
+            traces are held back), or ``None``.
     """
 
     sent: int

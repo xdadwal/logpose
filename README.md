@@ -1245,21 +1245,29 @@ backend can receive them without a Collector. Langfuse accepts OTLP at
 `base64("<public_key>:<secret_key>")`:
 
 ```python
+import asyncio
 import base64
 
 from logpose import send_traces
 
-auth = base64.b64encode(b"pk-lf-...:sk-lf-...").decode()
-result = await send_traces(
-    "https://cloud.langfuse.com/api/public/otel/v1/traces",
-    headers={"Authorization": f"Basic {auth}"},
-)
-print(result.sent, result.caught_up, result.error)
+
+async def main() -> None:
+    auth = base64.b64encode(b"pk-lf-...:sk-lf-...").decode()
+    result = await send_traces(
+        "https://cloud.langfuse.com/api/public/otel/v1/traces",
+        headers={"Authorization": f"Basic {auth}"},
+    )
+    print(result.sent, result.caught_up, result.error)
+
+
+asyncio.run(main())
 ```
 
 `cloud.langfuse.com` is the EU host; use `https://us.cloud.langfuse.com/...` for the
 US region, or your own host when self-hosting. Any other OTLP/HTTP endpoint works
-the same way (pass its URL and headers).
+the same way (pass its URL and headers). Put credentials in `headers`: a URL with
+`user:pass@` raises `LogposeError`, and keys in the query string end up in logs
+(`httpx` logs full request URLs at INFO level).
 
 Only traces whose root span has finished are sent, in the order they were written.
 Each request carries up to `batch_traces=50` traces and about `batch_bytes=4 MiB`
@@ -1267,9 +1275,11 @@ Each request carries up to `batch_traces=50` traces and about `batch_bytes=4 MiB
 committed to the database under `name` (default `"default"`), so the next call
 continues from there, including after a restart. Use a different `name` for each
 destination; each keeps its own cursor. One call sends at most `max_traces=1000`
-traces (dropped ones count too) and runs for at most `deadline=60` seconds
-(`None` removes either limit); each request times out after `request_timeout=10`
-seconds.
+traces (dropped and held-back ones count too) and runs for at most `deadline=60` seconds
+(`None` removes either limit); each request, start to finish, times out after
+`request_timeout=10` seconds, or sooner if the deadline comes first. The deadline
+is checked before each request and bounds every request and retry wait, so a call
+ends within `deadline` plus, at worst, one request's bound.
 
 logpose never schedules anything; the app owns the loop. For example, from a
 FastAPI lifespan:
@@ -1285,6 +1295,9 @@ from fastapi import FastAPI
 from logpose import send_traces
 
 log = logging.getLogger(__name__)
+
+URL = "https://collector.example.com:4318/v1/traces"
+HEADERS = {"Authorization": "Bearer ..."}  # load from your secrets store
 
 
 async def ship_traces() -> None:
@@ -1310,10 +1323,13 @@ async def lifespan(app: FastAPI):
         await task
 ```
 
-Or from cron, which works because the cursor is stored:
+Or from cron, which works because the cursor is stored. Cron runs in another
+working directory, so pass the database explicitly: `db_path` is resolved as
+everywhere else in logpose (the argument, else `LOGPOSE_DB_PATH`, else `logpose.db`
+in the working directory).
 
 ```
-* * * * * python -c "import asyncio; from logpose import send_traces; asyncio.run(send_traces('https://collector.example.com:4318/v1/traces'))"
+* * * * * python -c "import asyncio; from logpose import send_traces; asyncio.run(send_traces('https://collector.example.com:4318/v1/traces', db_path='/srv/app/logpose.db'))"
 ```
 
 Delivery is at-least-once. A batch that the endpoint accepted but whose commit
@@ -1321,31 +1337,45 @@ failed (for example the lock was lost) is sent again, so the backend may see a
 trace twice. A stored lock per `name` keeps overlapping calls (two workers, or a
 cron run starting before the last finished) from sending the same traces: the
 later call returns at once with `skipped=True`. A crashed holder's lock expires
-on its own.
+on its own: it is held for `deadline + request_timeout` seconds with a floor of
+60 s on the deadline part (70 s with the defaults), or 600 s when
+`deadline=None`, and renewed before every request.
 
-`SendResult` reports what happened. It does not raise for network or HTTP
-failures; only invalid arguments raise `LogposeError`.
+`SendResult` reports what happened. It does not raise for network, HTTP or
+database failures during the send (a database failure gives
+`error="store error: <ExceptionType>"` with the counts so far). Invalid arguments,
+and a store that cannot hold spans or send cursors, raise `LogposeError` before
+anything is sent.
 
 - `sent`: traces accepted and committed to the cursor.
 - `rejected_spans`: spans the endpoint reported rejecting inside accepted requests
   (OTLP partial success; also logged as a warning).
 - `dropped`: traces given up on and stepped over (see below).
 - `skipped`: another call held the lock; nothing was sent.
-- `caught_up`: every finished trace up to the end of the store was accepted. It is
-  `False` when a limit (`max_traces`, `deadline`, `error`) stopped the call early.
+- `caught_up`: every finished trace up to the end of the store was accepted (or
+  dropped). It is `False` when a limit (`max_traces`, `deadline`) or an error
+  stopped the call early, or when refused traces are being held back.
 - `error`: why the call stopped early, or `None`. It never contains header values.
 
-Timeouts, connection errors, `408`, `429`, `5xx` and `3xx` are retried up to
-`retry.max_attempts` (3) with backoff, honouring `Retry-After` (seconds, capped by
+Timeouts, connection errors, `408`, `429`, `5xx` and `3xx` are retried, with
+`retry.max_attempts=3` attempts in total, with backoff, honouring `Retry-After` (seconds, capped by
 `max_retry_after`). Redirects are not followed, so a `3xx` ends in an error rather
 than re-sending your credentials elsewhere. Any other status (such as `401` or
 `403`) stops the call with `error` set and leaves the cursor where it was.
 
 On `400` or `413` the batch is split in half until a single trace is left. A
-single trace the endpoint still refuses is dropped (logged, cursor moved past it)
-only if another trace in the same call was accepted, which shows the endpoint
-and credentials work. Otherwise the call stops with `error` set and the cursor
-does not move, so a wrong URL or bad credentials never discards traces.
+single trace the endpoint still refuses, or one that cannot be encoded, is held
+back and sending continues with the traces after it. When a later trace in the
+same call is accepted, the held-back traces before it are dropped (counted in
+`dropped`, one warning each with the trace id and reason) and the cursor moves
+past them. If the call ends any other way (end of the store, `max_traces`,
+`deadline`, an error) while traces are held back, nothing is dropped, the cursor
+stays just before the first of them, `caught_up` is `False`, and `error` holds the
+refusal unless something else stopped the call; the next call tries them again.
+Ten refused traces in a row with none accepted stop the call with `error` set.
+An endpoint that refuses everything (a wrong path, a proxy limit) therefore
+drops nothing; one that accepts some traces and refuses others drops only the
+refused ones.
 
 With `Tracing(capture_content=True)` the stored spans carry prompts, replies and
 tool arguments, and `send_traces` sends them. Leave `capture_content` off, or
@@ -1355,7 +1385,8 @@ export through a Collector that scrubs them, when the backend should not see tha
 This release stores the cursor and lock in a new `logpose_exporters` table, so
 databases it opens are upgraded to schema version 4, and older releases refuse
 them. Upgrade every process that shares a database together. To roll back, run
-`UPDATE logpose_schema SET version = 3` (the extra table is harmless to older code).
+`UPDATE logpose_schema SET version = 3` (the extra table is harmless to older
+code); upgrading again later keeps the table and its stored cursors.
 
 ### Purging
 
