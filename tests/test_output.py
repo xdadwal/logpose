@@ -252,10 +252,7 @@ def test_ref_with_siblings_is_inlined() -> None:
 
 
 def test_ref_with_siblings_round_trip() -> None:
-    text = (
-        '{"sub":{"a":1,"b":null},"titled":{"a":2,"b":3},'
-        '"plain":{"a":4,"b":null},"maybe":null}'
-    )
+    text = '{"sub":{"a":1,"b":null},"titled":{"a":2,"b":3},"plain":{"a":4,"b":null},"maybe":null}'
     out = parse_output(Described, text)
     assert out.sub == Sub(a=1, b=2)
     assert out.titled == Sub(a=2, b=3)

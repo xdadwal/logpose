@@ -79,6 +79,10 @@ _MIGRATIONS: list[list[str]] = [
         "CREATE INDEX logpose_spans_root_start ON logpose_spans (start_ns) "
         "WHERE parent_span_id IS NULL",
     ],
+    [
+        "CREATE TABLE logpose_exporters (name TEXT PRIMARY KEY, cursor INTEGER NULL, "
+        "lock_token TEXT NULL, lock_expires_at INTEGER NULL, updated_at INTEGER NOT NULL)",
+    ],
 ]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -955,6 +959,82 @@ class SQLiteStore:
             ]
         )
         return counts[0]
+
+    # --- exporters ----------------------------------------------------------------------
+
+    async def exporter_claim(
+        self, name: str, token: str, expires_at_ms: int, now_ms: int
+    ) -> tuple[bool, int | None]:
+        """Take the overlap lock for ``name``; return ``(claimed, stored_cursor)``.
+
+        Creates the row (cursor ``NULL``) if missing. The lock is claimed when it
+        is free or expired (``lock_expires_at < now_ms``). The stored cursor is
+        returned whether or not the claim succeeded.
+        """
+
+        async def run(db: aiosqlite.Connection) -> tuple[bool, int | None]:
+            await db.execute(
+                "INSERT OR IGNORE INTO logpose_exporters "
+                "(name, cursor, lock_token, lock_expires_at, updated_at) "
+                "VALUES (?, NULL, NULL, NULL, ?)",
+                (name, _now_ms()),
+            )
+            cur = await db.execute(
+                "UPDATE logpose_exporters SET lock_token = ?, lock_expires_at = ?, "
+                "updated_at = ? WHERE name = ? "
+                "AND (lock_token IS NULL OR lock_expires_at < ?)",
+                (token, expires_at_ms, _now_ms(), name, now_ms),
+            )
+            claimed = cur.rowcount == 1
+            await cur.close()
+            async with db.execute(
+                "SELECT cursor FROM logpose_exporters WHERE name = ?", (name,)
+            ) as sel:
+                row = await sel.fetchone()
+            return claimed, None if row is None or row[0] is None else int(row[0])
+
+        return await self._transaction(run)
+
+    async def exporter_renew(self, name: str, token: str, expires_at_ms: int) -> bool:
+        """Extend the lock if ``token`` still holds it; False if it was lost."""
+        counts = await self._write(
+            [
+                (
+                    "UPDATE logpose_exporters SET lock_expires_at = ?, updated_at = ? "
+                    "WHERE name = ? AND lock_token = ?",
+                    (expires_at_ms, _now_ms(), name, token),
+                )
+            ]
+        )
+        return counts[0] == 1
+
+    async def exporter_advance(
+        self, name: str, token: str, cursor: int, expires_at_ms: int
+    ) -> bool:
+        """Set the cursor and renew the lock, only if ``token`` still holds it."""
+        counts = await self._write(
+            [
+                (
+                    "UPDATE logpose_exporters SET cursor = ?, lock_expires_at = ?, "
+                    "updated_at = ? WHERE name = ? AND lock_token = ?",
+                    (cursor, expires_at_ms, _now_ms(), name, token),
+                )
+            ]
+        )
+        return counts[0] == 1
+
+    async def exporter_release(self, name: str, token: str) -> None:
+        """Clear the lock if ``token`` holds it; the cursor is kept."""
+        await self._write(
+            [
+                (
+                    "UPDATE logpose_exporters SET lock_token = NULL, "
+                    "lock_expires_at = NULL, updated_at = ? "
+                    "WHERE name = ? AND lock_token = ?",
+                    (_now_ms(), name, token),
+                )
+            ]
+        )
 
     async def run_id_exists(self, run_id: str) -> bool:
         async with self._lock:

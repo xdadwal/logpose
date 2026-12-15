@@ -307,4 +307,3 @@ async def test_discovered_tools_reach_the_provider_and_can_be_called():
     assert {"alpha", "beta", "gamma", "delta"} <= advertised
     assert result.text == "done"
     assert "alpha:7" in str(provider.requests[1].messages[-1].content)
-

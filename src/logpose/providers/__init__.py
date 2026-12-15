@@ -175,9 +175,7 @@ def _probe(info: ProviderInfo) -> ProviderStatus:
             detail=""
             if ready
             else (
-                f"Set ${info.env_vars[0]}."
-                if info.env_vars
-                else "No credential source configured."
+                f"Set ${info.env_vars[0]}." if info.env_vars else "No credential source configured."
             ),
         )
     return ProviderStatus(name=info.name, ready=True, credential="none")

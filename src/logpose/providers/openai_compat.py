@@ -125,6 +125,7 @@ def _provider_error_message_from_body(body: str) -> str | None:
     message = error.get("message") if isinstance(error, dict) else None
     return message.strip() or None if isinstance(message, str) else None
 
+
 _CONNECT_HINT = "Could not reach the model server at {base_url}. Check that it is running."
 
 
@@ -430,10 +431,7 @@ class OpenAICompatProvider:
     def __repr__(self) -> str:
         """Describe the provider without revealing the API key."""
         key = redact(self._api_key) if self._api_key else None
-        return (
-            f"{type(self).__name__}(base_url={self.base_url!r}, "
-            f"api_key={key!r})"
-        )
+        return f"{type(self).__name__}(base_url={self.base_url!r}, api_key={key!r})"
 
     # -- plumbing -----------------------------------------------------------
 

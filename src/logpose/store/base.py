@@ -18,6 +18,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from logpose.tracing.spans import SpanRecord
 
 __all__ = [
+    "ExporterStore",
     "RunRecord",
     "SessionHandle",
     "SessionStore",
@@ -237,3 +238,24 @@ class SpanStore(Protocol):
     ) -> AsyncIterator[tuple[int, SpanRecord]]: ...
 
     async def purge_spans(self, older_than_ms: int) -> int: ...
+
+
+@runtime_checkable
+class ExporterStore(Protocol):
+    """Optional extra a store may implement: per-destination export cursor and lock.
+
+    Used by ``send_traces`` to resume after the last exported span and to keep two
+    overlapping sends to the same destination from exporting the same spans.
+    """
+
+    async def exporter_claim(
+        self, name: str, token: str, expires_at_ms: int, now_ms: int
+    ) -> tuple[bool, int | None]: ...
+
+    async def exporter_renew(self, name: str, token: str, expires_at_ms: int) -> bool: ...
+
+    async def exporter_advance(
+        self, name: str, token: str, cursor: int, expires_at_ms: int
+    ) -> bool: ...
+
+    async def exporter_release(self, name: str, token: str) -> None: ...
