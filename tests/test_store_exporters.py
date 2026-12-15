@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -27,7 +28,7 @@ async def store(tmp_path: Path) -> AsyncIterator[SQLiteStore]:
 
 
 def _cursor(path: Path, name: str) -> int | None:
-    with sqlite3.connect(path) as conn:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
         row = conn.execute(
             "SELECT cursor FROM logpose_exporters WHERE name = ?", (name,)
         ).fetchone()
@@ -89,6 +90,12 @@ async def test_claim_takes_over_expired_lock(tmp_path: Path, store: SQLiteStore)
     assert await store.exporter_advance("lf", "t1", 9, 6000) is False
     assert await store.exporter_renew("lf", "t1", 6000) is False
     assert _cursor(tmp_path / "s.db", "lf") == 7
+
+
+async def test_lock_expiring_exactly_now_is_not_claimable(store: SQLiteStore) -> None:
+    await store.exporter_claim("lf", "t1", 2000, 1000)
+    assert (await store.exporter_claim("lf", "t2", 5000, 2000))[0] is False
+    assert (await store.exporter_claim("lf", "t2", 5000, 2001))[0] is True
 
 
 async def test_not_claimed_returns_stored_cursor(store: SQLiteStore) -> None:

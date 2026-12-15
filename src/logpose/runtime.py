@@ -20,7 +20,6 @@ __all__ = [
     "current_runtime_context",
 ]
 
-
 @dataclass(frozen=True)
 class RuntimeContext:
     """Correlation identifiers for the operation currently executing.
@@ -94,7 +93,11 @@ class RuntimeEvent:
         """Return primitive, namespaced fields safe to attach to a LogRecord."""
         fields: dict[str, str | int | float | bool | None] = {"logpose_event": self.name}
         fields.update(
-            {f"logpose_{name}": value for name, value in self.__dict__.items() if name != "name"}
+            {
+                f"logpose_{name}": value
+                for name, value in self.__dict__.items()
+                if name != "name"
+            }
         )
         return fields
 

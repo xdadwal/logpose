@@ -708,7 +708,7 @@ def _make_v1_database(path: Path) -> None:
         conn.close()
 
 
-async def test_schema_migrates_v1_to_v3(tmp_path: Path) -> None:
+async def test_schema_migrates_v1_to_v4(tmp_path: Path) -> None:
     p = tmp_path / "t.db"
     _make_v1_database(p)
     async with SQLiteStore(p) as s:

@@ -27,7 +27,6 @@ __all__ = [
     "Provider",
 ]
 
-
 @dataclass(frozen=True)
 class ToolSpec:
     """The provider-visible description of a tool.

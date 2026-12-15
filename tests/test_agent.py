@@ -246,9 +246,8 @@ def test_provider_without_model_default_is_accepted() -> None:
 async def test_extra_is_forwarded_to_every_request() -> None:
     # Regression: CompletionRequest.extra is the documented provider escape
     # hatch and is consumed by AnthropicProvider, but Agent offered no way in.
-    provider = FakeProvider(
-        [ScriptedTurn.tool_use(tool_call("add", {"a": 1, "b": 2})), ScriptedTurn.text("3")]
-    )
+    provider = FakeProvider([ScriptedTurn.tool_use(tool_call("add", {"a": 1, "b": 2}))
+                             , ScriptedTurn.text("3")])
     extra = {"tool_choice": {"type": "any"}, "stop_sequences": ["</done>"]}
     agent = Agent(provider, model="test-model", tools=[add], extra=extra)
 
@@ -976,12 +975,10 @@ async def test_max_iterations_of_one_still_allows_a_single_turn() -> None:
 
 
 async def test_unlimited_iterations_can_finish_beyond_the_default_cap() -> None:
-    provider = FakeProvider(
-        [
-            *[ScriptedTurn.tool_use(tool_call("add", {"a": 1, "b": 1})) for _ in range(30)],
-            ScriptedTurn.text("done"),
-        ]
-    )
+    provider = FakeProvider([
+        *[ScriptedTurn.tool_use(tool_call("add", {"a": 1, "b": 1})) for _ in range(30)],
+        ScriptedTurn.text("done"),
+    ])
     result = await Agent(provider, model="test-model", tools=[add], max_iterations=None).run("go")
     assert result.iterations == 31
     assert result.text == "done"
@@ -1765,8 +1762,7 @@ async def test_retryable_failure_reports_exhausted_attempt_count() -> None:
         ]
     )
     agent = Agent(
-        provider,
-        model="test-model",
+        provider, model="test-model",
         retry_policy=RetryPolicy(max_attempts=2, initial_delay=0, jitter=0),
     )
 
@@ -1785,8 +1781,7 @@ async def test_pre_delta_provider_turn_timeout_is_retried() -> None:
         ]
     )
     agent = Agent(
-        provider,
-        model="test-model",
+        provider, model="test-model",
         provider_turn_timeout=0.01,
         retry_policy=RetryPolicy(initial_delay=0, jitter=0),
     )
@@ -1816,8 +1811,7 @@ async def test_post_delta_provider_turn_timeout_is_partial_and_not_retried() -> 
 
     provider = SlowAfterDelta()
     agent = Agent(
-        provider,
-        model="test-model",
+        provider, model="test-model",
         provider_turn_timeout=0.01,
         retry_policy=RetryPolicy(initial_delay=0, jitter=0),
     )
@@ -1935,7 +1929,9 @@ async def test_run_timeout_raises_with_partial_history() -> None:
         [ScriptedTurn.tool_use(tool_call("add", {"a": 1, "b": 1}), delay=0.2)],
         repeat_last=True,
     )
-    agent = Agent(provider, model="m", tools=[add], run_timeout=0.3, provider_turn_timeout=None)
+    agent = Agent(
+        provider, model="m", tools=[add], run_timeout=0.3, provider_turn_timeout=None
+    )
     with pytest.raises(RunTimeoutError) as excinfo:
         await agent.run("go")
     assert excinfo.value.run_timeout == 0.3
@@ -2037,7 +2033,9 @@ async def test_run_timed_out_event_is_emitted() -> None:
 async def test_run_deadline_never_cancels_the_consumer_between_events() -> None:
     """A slow consumer (e.g. a websocket send) must get RunTimeoutError, not a
     CancelledError injected into its own code."""
-    provider = FakeProvider([ScriptedTurn.text("abc", chunks=["a", "b", "c"])], repeat_last=True)
+    provider = FakeProvider(
+        [ScriptedTurn.text("abc", chunks=["a", "b", "c"])], repeat_last=True
+    )
     agent = Agent(provider, model="m", run_timeout=0.2)
     seen: list[str] = []
     with pytest.raises(RunTimeoutError):
@@ -2108,6 +2106,7 @@ async def test_run_timeout_terminates_running_sync_tools() -> None:
     assert time.monotonic() - started < 2
 
 
+
 @pytest.mark.parametrize("run_timeout", [None, 30])
 async def test_a_gates_own_timeout_is_not_a_run_timeout(run_timeout: float | None) -> None:
     async def gate(call: ToolUseBlock) -> None:
@@ -2147,11 +2146,7 @@ async def test_run_timeout_journals_an_outcome_for_cancelled_tools() -> None:
 
     provider = FakeProvider([ScriptedTurn.tool_use(tool_call("slow", {}, id="t1"))])
     agent = Agent(
-        provider,
-        model="m",
-        tools=[slow],
-        tool_timeout=None,
-        run_timeout=0.2,
+        provider, model="m", tools=[slow], tool_timeout=None, run_timeout=0.2,
         tool_observer=observer,
     )
     with pytest.raises(RunTimeoutError):

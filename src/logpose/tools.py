@@ -724,7 +724,8 @@ class ToolDef:
         """
         if not isinstance(args, Mapping):
             raise ToolExecutionError(
-                f"Tool {self.name!r} expected an object of arguments, got {type(args).__name__}.",
+                f"Tool {self.name!r} expected an object of arguments, "
+                f"got {type(args).__name__}.",
                 safe_to_expose=True,
             )
         if self.args_model is None:

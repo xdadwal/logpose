@@ -298,7 +298,9 @@ async def test_a_models_failure_becomes_a_provider_error() -> None:
 
 async def test_every_built_in_provider_exposes_list_models() -> None:
     """The consistency the catalog promises: one call works everywhere."""
-    for name, provider_class in (("openai-compat", OpenAICompatProvider),):
+    for name, provider_class in (
+        ("openai-compat", OpenAICompatProvider),
+    ):
         assert callable(getattr(provider_class, "list_models", None)), name
         assert provider_info(name).supports_model_discovery
 

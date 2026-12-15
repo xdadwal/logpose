@@ -414,8 +414,12 @@ async def test_tool_calls_win_over_a_stop_finish_reason() -> None:
 
 
 async def test_malformed_and_noise_lines_are_ignored() -> None:
-    body = b": keep-alive comment\n\nevent: ping\n\ndata: not json at all\n\ndata: []\n\n" + sse(
-        delta_chunk(content="ok"), finish_chunk("stop")
+    body = (
+        b": keep-alive comment\n\n"
+        b"event: ping\n\n"
+        b"data: not json at all\n\n"
+        b"data: []\n\n"
+        + sse(delta_chunk(content="ok"), finish_chunk("stop"))
     )
     events = await drain(make_provider(Recorder(body)), request())
     assert events[-1].message.text == "ok"
@@ -859,7 +863,9 @@ async def test_400_without_response_format_is_a_plain_provider_error() -> None:
 
 
 async def test_extra_body_and_request_response_format_conflict() -> None:
-    provider = make_provider(Recorder(), extra_body={"response_format": {"type": "text"}})
+    provider = make_provider(
+        Recorder(), extra_body={"response_format": {"type": "text"}}
+    )
     req = request(extra={"response_format": _RESPONSE_FORMAT})
     with pytest.raises(LogposeError, match="response_format"):
         await drain(provider, req)
