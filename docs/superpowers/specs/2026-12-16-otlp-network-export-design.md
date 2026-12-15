@@ -202,7 +202,7 @@ Per POST:
 - Default `retry` for sending: `RetryPolicy(max_attempts=3, initial_delay=1.0,
   max_delay=10.0, max_retry_after=30.0)`.
 - Redirects are not followed (a redirect could forward credentials elsewhere);
-  a 3xx is retryable once and then an error.
+  a 3xx is retried like other retryable statuses (up to `max_attempts`) and then an error.
 - A single trace whose encoded JSON exceeds `batch_bytes` is sent alone (not
   dropped up front); the endpoint decides.
 - `deadline` is checked between requests and also bounds retry sleeps; when it
