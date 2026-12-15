@@ -121,3 +121,16 @@ async def test_release_only_with_token(store: SQLiteStore) -> None:
 async def test_names_are_independent(store: SQLiteStore) -> None:
     assert (await store.exporter_claim("a", "t1", 2000, 1000))[0] is True
     assert (await store.exporter_claim("b", "t2", 2000, 1000))[0] is True
+
+
+async def test_rollback_to_v3_keeping_table_then_reupgrade(tmp_path: Path) -> None:
+    p = tmp_path / "t.db"
+    async with SQLiteStore(p) as s:
+        await s.exporter_claim("lf", "t1", 2000, 1000)
+        await s.exporter_advance("lf", "t1", 7, 2000)
+    with sqlite3.connect(p) as conn:
+        conn.execute("UPDATE logpose_schema SET version = 3")
+    async with SQLiteStore(p) as s:
+        assert await s.exporter_claim("lf", "t2", 9000, 5000) == (True, 7)
+    with sqlite3.connect(p) as conn:
+        assert conn.execute("SELECT version FROM logpose_schema").fetchone() == (4,)

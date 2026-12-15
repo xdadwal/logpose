@@ -80,8 +80,11 @@ _MIGRATIONS: list[list[str]] = [
         "WHERE parent_span_id IS NULL",
     ],
     [
-        "CREATE TABLE logpose_exporters (name TEXT PRIMARY KEY, cursor INTEGER NULL, "
-        "lock_token TEXT NULL, lock_expires_at INTEGER NULL, updated_at INTEGER NOT NULL)",
+        # IF NOT EXISTS: a database rolled back to version 3 by hand keeps the
+        # table, and upgrading it again must still work.
+        "CREATE TABLE IF NOT EXISTS logpose_exporters (name TEXT PRIMARY KEY, "
+        "cursor INTEGER NULL, lock_token TEXT NULL, lock_expires_at INTEGER NULL, "
+        "updated_at INTEGER NOT NULL)",
     ],
 ]
 SCHEMA_VERSION = len(_MIGRATIONS)
