@@ -1099,7 +1099,11 @@ A trace has an `invoke_agent` root span per run with `chat`, `execute_tool`,
 `guardrail` and `compaction` child spans. Without `capture_content` spans carry
 metadata only: models, token counts, finish reasons, tool names, outcomes and
 your run metadata. With `Tracing(capture_content=True)` they also carry prompts,
-outputs, reasoning, tool arguments and results, and exception messages.
+outputs, reasoning, tool arguments and results, and exception messages. The
+system prompt is recorded as `gen_ai.system_instructions` on the `invoke_agent`
+span and also leads each `chat` span's `gen_ai.input.messages` as a `system`
+message, so backends that show a call's input from that attribute (such as
+Langfuse) display it.
 
 A run that passes `extra=` (or whose agent sets `extra`) also records
 `logpose.request.extra_keys` on the `invoke_agent` span: the sorted key names of

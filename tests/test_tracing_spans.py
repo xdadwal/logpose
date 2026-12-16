@@ -346,6 +346,24 @@ async def test_capture_on_stores_messages_with_tail_truncation() -> None:
     assert messages == [{"role": "user", "parts": [{"type": "text", "content": "go"}]}]
 
 
+async def test_chat_input_messages_lead_with_system_prompt() -> None:
+    agent = Agent(
+        FakeProvider(ScriptedTurn.text("ok")),
+        model="m",
+        system="Be terse.",
+        tracing=Tracing(capture_content=True),
+    )
+    await agent.run("go")
+    spans = spans_of(agent)
+    (chat,) = by_op(spans, "chat")
+    assert json.loads(chat.attributes[sc.GEN_AI_INPUT_MESSAGES]) == [
+        {"role": "system", "parts": [{"type": "text", "content": "Be terse."}]},
+        {"role": "user", "parts": [{"type": "text", "content": "go"}]},
+    ]
+    (root,) = by_op(spans, "invoke_agent")
+    assert "Be terse." in root.attributes[sc.GEN_AI_SYSTEM_INSTRUCTIONS]
+
+
 async def test_content_cap_is_configurable() -> None:
     agent = Agent(
         FakeProvider(ScriptedTurn.text("x" * 500)),

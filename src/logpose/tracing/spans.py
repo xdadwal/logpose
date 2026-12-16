@@ -194,9 +194,17 @@ def _message_dict(message: Message) -> dict[str, Any]:
     return {"role": role, "parts": [_part(block) for block in message.content]}
 
 
-def _messages_json(messages: Sequence[Message]) -> str:
-    """GenAI ``gen_ai.input.messages`` JSON for ``messages``."""
-    return json.dumps([_message_dict(m) for m in messages], ensure_ascii=False, default=str)
+def _messages_json(messages: Sequence[Message], system: str | None = None) -> str:
+    """GenAI ``gen_ai.input.messages`` JSON for ``messages``.
+
+    ``system``, when given, leads as a ``system`` message: backends such as
+    Langfuse show a call's input from this attribute alone and do not read
+    ``gen_ai.system_instructions``.
+    """
+    items = [_message_dict(m) for m in messages]
+    if system:
+        items.insert(0, {"role": "system", "parts": [{"type": "text", "content": system}]})
+    return json.dumps(items, ensure_ascii=False, default=str)
 
 
 def _usage_attributes(usage: Usage) -> dict[str, Any]:
@@ -555,7 +563,9 @@ class _SpanBuilder:
         if attempt > 1 and first is not None:
             span.attributes[sc.LOGPOSE_INPUT_SAME_AS_SPAN] = first.span_id
         elif self._capture:
-            self._content(span, sc.GEN_AI_INPUT_MESSAGES, _messages_json(request.messages))
+            self._content(
+                span, sc.GEN_AI_INPUT_MESSAGES, _messages_json(request.messages, request.system)
+            )
         return span
 
     @_guarded
