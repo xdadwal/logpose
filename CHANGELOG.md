@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With `capture_content=True`, each `chat` span's `gen_ai.input.messages` now
+  starts with the system prompt as a `system` message, so backends that read a
+  call's input only from that attribute (such as Langfuse) show it. It is still
+  recorded as `gen_ai.system_instructions` on the `invoke_agent` span.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
