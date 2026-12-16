@@ -49,6 +49,8 @@ EXPECTED_API = {
     "ToolObserver",
     "Tracing",
     "export_traces",
+    "send_traces",
+    "SendResult",
     "ExportResult",
     "ContextInput",
     "ContextPolicy",

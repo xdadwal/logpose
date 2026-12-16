@@ -138,6 +138,11 @@ def _request(spans: list[SpanRecord], version: str) -> dict[str, Any]:
     }
 
 
+def _merge_requests(requests: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine several ``ExportTraceServiceRequest`` dicts into one request."""
+    return {"resourceSpans": [rs for r in requests for rs in r["resourceSpans"]]}
+
+
 def _to_us(moment: datetime, name: str) -> int:
     if moment.tzinfo is None or moment.utcoffset() is None:
         raise LogposeError(f"{name} must be a timezone-aware datetime.")

@@ -90,7 +90,7 @@ async def test_migrates_v2_to_v3_preserving_data(tmp_path: Path) -> None:
         await s.write_spans([_span()])
         assert len(await _read(s)) == 1
     conn = sqlite3.connect(p)
-    assert conn.execute("SELECT version FROM logpose_schema").fetchone() == (3,)
+    assert conn.execute("SELECT version FROM logpose_schema").fetchone() == (4,)
     assert conn.execute("SELECT metadata FROM logpose_runs WHERE run_id='old'").fetchone() == (
         None,
     )

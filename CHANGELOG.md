@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `send_traces()` and `SendResult`: POST finished traces to an OTLP/HTTP endpoint
+  (for example Langfuse) as JSON. Progress is stored per `name`, overlapping calls
+  skip, delivery is at-least-once, and transient failures are retried. A trace the
+  endpoint refuses (`400`/`413`) or that cannot be encoded is held back and dropped
+  only when a later trace in the same call is accepted; ten refusals in a row stop
+  the call, and `drop_refused=True` drops refused traces at once to get past them.
+  Traces captured with `capture_content=True` are sent.
+
+### Changed
+
+- The span database schema is now version 4 (new `logpose_exporters` table for
+  send cursors and locks). Releases before this one refuse a database upgraded by
+  it: upgrade every process sharing a database together. To roll back, run
+  `UPDATE logpose_schema SET version = 3`; upgrading again afterwards works.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
