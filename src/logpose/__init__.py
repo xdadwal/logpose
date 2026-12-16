@@ -127,7 +127,7 @@ from logpose.tracing.export import ExportResult, export_traces
 from logpose.tracing.send import SendResult, send_traces
 from logpose.tracing.spans import Tracing
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "__version__",
