@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
 ### Added
 
 - `send_traces()` and `SendResult`: POST finished traces to an OTLP/HTTP endpoint
@@ -556,6 +558,7 @@ whichever backend is behind them.
 - `import logpose` imports no provider SDK, reads no credential, and makes no
   network call; backends are resolved by name and import lazily.
 
-[Unreleased]: https://github.com/xdadwal/logpose/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/xdadwal/logpose/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/xdadwal/logpose/releases/tag/v0.3.0
 [0.2.0]: https://github.com/xdadwal/logpose/releases/tag/v0.2.0
 [0.1.0]: https://github.com/xdadwal/logpose/releases/tag/v0.1.0
