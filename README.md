@@ -1275,7 +1275,7 @@ Each request carries up to `batch_traces=50` traces and about `batch_bytes=4 MiB
 committed to the database under `name` (default `"default"`), so the next call
 continues from there, including after a restart. Use a different `name` for each
 destination; each keeps its own cursor. One call sends at most `max_traces=1000`
-traces (dropped and held-back ones count too) and runs for at most `deadline=60` seconds
+traces (dropped ones count too; held-back ones do not) and runs for at most `deadline=60` seconds
 (`None` removes either limit); each request, start to finish, times out after
 `request_timeout=10` seconds, or sooner if the deadline comes first. The deadline
 is checked before each request and bounds every request and retry wait, so a call
@@ -1338,8 +1338,9 @@ trace twice. A stored lock per `name` keeps overlapping calls (two workers, or a
 cron run starting before the last finished) from sending the same traces: the
 later call returns at once with `skipped=True`. A crashed holder's lock expires
 on its own: it is held for `deadline + request_timeout` seconds with a floor of
-60 s on the deadline part (70 s with the defaults), or 600 s when
-`deadline=None`, and renewed before every request.
+60 s on the deadline part (70 s with the defaults), or 600 s plus
+`request_timeout` when `deadline=None`, and renewed before every request. A call
+cancelled at any point, even while taking the lock, releases it.
 
 `SendResult` reports what happened. It does not raise for network, HTTP or
 database failures during the send (a database failure gives
@@ -1376,6 +1377,13 @@ Ten refused traces in a row with none accepted stop the call with `error` set.
 An endpoint that refuses everything (a wrong path, a proxy limit) therefore
 drops nothing; one that accepts some traces and refuses others drops only the
 refused ones.
+
+If `error` keeps reporting the same refusal call after call, ten or more traces
+the endpoint will never accept are sitting at the cursor. Once you have checked
+the endpoint itself is fine, run one call with `drop_refused=True`: each refused
+trace is then dropped at once (counted and logged) and the cursor moves past it.
+Leave it off normally, since with it on a misconfigured endpoint drops
+everything.
 
 With `Tracing(capture_content=True)` the stored spans carry prompts, replies and
 tool arguments, and `send_traces` sends them. Leave `capture_content` off, or

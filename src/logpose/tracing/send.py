@@ -42,6 +42,8 @@ _LOGGER = logging.getLogger("logpose.trace")
 _ERROR_BODY = 200
 _LOG_BODY = 500
 _MAX_REFUSED = 10  # refused traces in a row, with none accepted, before stopping
+_NO_DEADLINE_TTL = 600.0  # seconds of lock per renewal when deadline=None, plus request_timeout
+_MAX_TTL_MS = 366 * 24 * 3600 * 1000  # keeps lock expiry times inside SQLite's int64
 
 _sleep = asyncio.sleep
 _monotonic = time.monotonic
@@ -82,9 +84,17 @@ def _make_client(timeout: float) -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
 
-def _positive(name: str, value: float | None) -> None:
-    if value is not None and (isinstance(value, bool) or not value > 0):
-        raise LogposeError(f"{name} must be positive, got {value!r}.")
+def _positive(name: str, value: object, *, optional: bool = False) -> None:
+    if value is None and optional:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not value > 0
+    ):
+        allowed = "a positive finite number" + (" or None" if optional else "")
+        raise LogposeError(f"{name} must be {allowed}, got {value!r}.")
 
 
 async def send_traces(
@@ -99,6 +109,7 @@ async def send_traces(
     request_timeout: float = 10.0,
     deadline: float | None = 60.0,
     retry: RetryPolicy = SEND_RETRY_POLICY,
+    drop_refused: bool = False,
 ) -> SendResult:
     """POST finished traces to an OTLP/HTTP endpoint as JSON.
 
@@ -111,7 +122,8 @@ async def send_traces(
     trace) or that cannot be encoded is held back while later traces are sent. It
     is dropped (counted and logged) only when a later trace in the same call is
     accepted; otherwise the cursor stays before it and the next call tries again.
-    Ten refused traces in a row stop the call.
+    Ten refused traces in a row stop the call. With ``drop_refused=True`` a refused
+    trace is dropped at once instead, so refused traces can never stall the cursor.
 
     Args:
         endpoint: Full ``http://`` or ``https://`` URL (for example ``.../v1/traces``).
@@ -122,8 +134,9 @@ async def send_traces(
             ``Content-Type`` is always ``application/json``.
         name: Cursor and lock name, ``[A-Za-z0-9._-]{1,64}``.
         db_path: The database to read, resolved as ``export_traces`` does.
-        max_traces: Most traces to send, drop or hold back in this call; ``None``
-            for no limit.
+        max_traces: Most traces to send or drop in this call; ``None`` for no
+            limit. Held-back traces do not count, so a refused trace at the front
+            cannot use up a small limit.
         batch_traces: Most traces per request.
         batch_bytes: Approximate largest request body; a single larger trace is
             sent alone.
@@ -131,6 +144,11 @@ async def send_traces(
         deadline: Seconds allowed for the whole call; ``None`` for no limit. A
             request is also cut off when the deadline passes.
         retry: Retry policy for transient failures.
+        drop_refused: Drop a refused or unencodable trace immediately (counted and
+            logged) instead of holding it back. Use it to get past traces the
+            endpoint will never accept when ``error`` keeps reporting the same
+            refusal; leave it off normally, so a misconfigured endpoint that
+            refuses everything drops nothing.
 
     Raises:
         LogposeError: An invalid argument, or a store that cannot hold spans or
@@ -153,7 +171,9 @@ async def send_traces(
     ):
         raise LogposeError(f"max_traces must be a positive integer or None, got {max_traces!r}.")
     _positive("request_timeout", request_timeout)
-    _positive("deadline", deadline)
+    _positive("deadline", deadline, optional=True)
+    if not isinstance(drop_refused, bool):
+        raise LogposeError(f"drop_refused must be a bool, got {drop_refused!r}.")
 
     import sqlite3
 
@@ -173,9 +193,7 @@ async def send_traces(
         request_headers["User-Agent"] = f"logpose/{version}"
     request_headers["Content-Type"] = "application/json"
 
-    ttl_ms = int(
-        ((max(deadline, 60.0) + request_timeout) if deadline is not None else 600.0) * 1000
-    )
+    ttl_ms = min(_MAX_TTL_MS, _lock_ttl_ms(deadline, request_timeout))
     token = secrets.token_hex(16)
     # Store failures once the send has started are reported, not raised.
     store_errors = (sqlite3.Error, LogposeError)
@@ -186,6 +204,12 @@ async def send_traces(
         return SendResult(
             0, 0, 0, skipped=False, caught_up=False, cursor=None, error=_store_error(exc)
         )
+    except BaseException:
+        # Cancelled while claiming: the claim may still have committed, so release
+        # it (a no-op unless this token holds the lock) instead of leaving it held
+        # until it expires.
+        await _release(store, name, token)
+        raise
     if not claimed:
         return SendResult(0, 0, 0, skipped=True, caught_up=False, cursor=cursor, error=None)
 
@@ -200,6 +224,7 @@ async def send_traces(
         request_timeout,
         None if deadline is None else _monotonic() + deadline,
         cursor,
+        drop_refused,
     )
     try:
         async with _make_client(request_timeout) as client:
@@ -209,16 +234,36 @@ async def send_traces(
                 _LOGGER.warning("send_traces %r: store error (%s)", name, type(exc).__name__)
                 sender.error = _store_error(exc)
     finally:
-        try:
-            # Shielded so a second cancellation cannot leave the lock held until
-            # it expires; a failure here is logged and never replaces the
-            # exception (or result) already on its way out.
-            await asyncio.shield(store.exporter_release(name, token))
-        except Exception as exc:
-            _LOGGER.warning(
-                "send_traces %r: could not release the lock (%s)", name, type(exc).__name__
-            )
+        await _release(store, name, token)
     return sender.result()
+
+
+def _lock_ttl_ms(deadline: float | None, request_timeout: float) -> int:
+    """How long each claim or renewal holds the lock.
+
+    It must outlast the gap between renewals (one request plus one retry wait),
+    which the deadline bounds; without a deadline it is a flat allowance plus
+    ``request_timeout``.
+    """
+    seconds = (
+        max(deadline, 60.0) + request_timeout
+        if deadline is not None
+        else _NO_DEADLINE_TTL + request_timeout
+    )
+    return int(seconds * 1000)
+
+
+async def _release(store: Any, name: str, token: str) -> None:
+    """Release the lock if ``token`` holds it.
+
+    Shielded so a second cancellation cannot leave the lock held until it expires;
+    a failure is logged and never replaces the exception (or result) already on
+    its way out.
+    """
+    try:
+        await asyncio.shield(store.exporter_release(name, token))
+    except Exception as exc:
+        _LOGGER.warning("send_traces %r: could not release the lock (%s)", name, type(exc).__name__)
 
 
 def _netloc(url: str) -> str:
@@ -311,6 +356,7 @@ class _Sender:
         request_timeout: float,
         deadline_at: float | None,
         cursor: int | None,
+        drop_refused: bool = False,
     ) -> None:
         self.store = store
         self.endpoint = endpoint
@@ -323,6 +369,7 @@ class _Sender:
         self.deadline_at = deadline_at
         self.cursor = cursor
         self.position = cursor
+        self.drop_refused = drop_refused
         self.pending: list[tuple[_Item, str]] = []
         self.refusal: str | None = None
         self.exhausted = False
@@ -345,7 +392,9 @@ class _Sender:
         """Read and deliver batches until a limit, an error or the end of the store."""
         self.client = client
         while True:
-            done = self.sent + self.dropped + len(self.pending)
+            # Held-back traces do not count, so refused traces at the front cannot
+            # use up the budget; they are bounded by _MAX_REFUSED instead.
+            done = self.sent + self.dropped
             budget = None if max_traces is None else max_traces - done
             if budget is not None and budget <= 0:
                 return
@@ -386,7 +435,7 @@ class _Sender:
         first = items[0]
         if first.request is None:
             reason = f"could not be encoded ({first.failure})"
-            return self._refuse(first, reason, f"trace {first.trace_id} {reason}")
+            return await self._refuse(first, reason, f"trace {first.trace_id} {reason}")
         outcome, response = await self._post(items)
         if outcome == "stop" or response is None:
             return False
@@ -397,7 +446,7 @@ class _Sender:
             return await self.deliver(items[:mid]) and await self.deliver(items[mid:])
         body = response.text.strip()[:_LOG_BODY]
         reason = f"HTTP {response.status_code}" + (f": {body}" if body else "")
-        return self._refuse(first, reason, _http_error(response))
+        return await self._refuse(first, reason, _http_error(response))
 
     async def _advance(self, seq: int) -> bool:
         if not await self.store.exporter_advance(
@@ -431,8 +480,20 @@ class _Sender:
             )
         return True
 
-    def _refuse(self, item: _Item, reason: str, error: str) -> bool:
-        """Hold back a single refused trace; stop after too many in a row."""
+    async def _refuse(self, item: _Item, reason: str, error: str) -> bool:
+        """Hold back a single refused trace; stop after too many in a row.
+
+        With ``drop_refused`` the trace is dropped at once and the cursor moves past it.
+        """
+        if self.drop_refused:
+            if not await self._advance(item.seq):
+                return False
+            self.dropped += 1
+            self.position = item.seq
+            _LOGGER.warning(
+                "send_traces %r: dropped trace %s (%s)", self.name, item.trace_id, reason
+            )
+            return True
         self.pending.append((item, reason))
         self.position = item.seq
         self.refusal = error

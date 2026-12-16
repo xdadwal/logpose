@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skip, delivery is at-least-once, and transient failures are retried. A trace the
   endpoint refuses (`400`/`413`) or that cannot be encoded is held back and dropped
   only when a later trace in the same call is accepted; ten refusals in a row stop
-  the call. Traces captured with `capture_content=True` are sent.
+  the call, and `drop_refused=True` drops refused traces at once to get past them.
+  Traces captured with `capture_content=True` are sent.
 
 ### Changed
 

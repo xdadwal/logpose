@@ -13,6 +13,13 @@ earlier in the call" rule, which let a refused trace at the head of the cursor
 block every later trace, and let one early accept turn a broken endpoint into
 mass drops.
 
+Revised after the PR #33 review (owner: "fix all"): held-back traces no longer
+count toward `max_traces`, so a refused trace at the head cannot use up a small
+limit; `drop_refused=True` drops a refused trace at once, as the escape hatch when
+a run of ten or more permanently refused traces would otherwise stall the cursor;
+with `deadline=None` the lock TTL is 600 s plus `request_timeout`; a call
+cancelled while claiming the lock releases it.
+
 Builder's calls (reviewer, accepted): the lock is renewed per request, not only
 per batch; a trace that fails to encode follows the same hold-back rule as a
 single-trace 400; a skipped call returns the stored cursor and `caught_up=False`.
@@ -116,6 +123,7 @@ async def send_traces(
     request_timeout: float = 10.0,          # per HTTP request, seconds
     deadline: float | None = 60.0,          # whole call, seconds; None = unlimited
     retry: RetryPolicy = <send default>,    # see Failure handling
+    drop_refused: bool = False,             # drop refused traces at once (escape hatch)
 ) -> SendResult: ...
 ```
 
@@ -181,7 +189,8 @@ logpose_exporters (
   one has expired. If another live lock is held, the call returns
   `SendResult(skipped=True, ...)` immediately; it does not wait.
 - `lock_ttl` is internal: `max(deadline, 60s)` plus one request timeout, or
-  10 minutes when `deadline` is `None`, renewed after each batch. A crashed
+  10 minutes plus one request timeout when `deadline` is `None`, renewed before
+  each request and after each batch. A crashed
   process's lock therefore frees itself.
 - Every cursor update is conditional on still holding the token
   (`WHERE name = ? AND lock_token = ?`). If the lock was lost (expired and taken

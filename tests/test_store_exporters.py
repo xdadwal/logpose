@@ -92,6 +92,15 @@ async def test_claim_takes_over_expired_lock(tmp_path: Path, store: SQLiteStore)
     assert _cursor(tmp_path / "s.db", "lf") == 7
 
 
+async def test_advance_and_renew_extend_the_lock(store: SQLiteStore) -> None:
+    await store.exporter_claim("lf", "t1", 2000, 1000)
+    assert await store.exporter_advance("lf", "t1", 7, 5000)
+    assert (await store.exporter_claim("lf", "t2", 9000, 3000))[0] is False
+    assert await store.exporter_renew("lf", "t1", 8000)
+    assert (await store.exporter_claim("lf", "t2", 9000, 6000))[0] is False
+    assert (await store.exporter_claim("lf", "t2", 9000, 8001))[0] is True
+
+
 async def test_lock_expiring_exactly_now_is_not_claimable(store: SQLiteStore) -> None:
     await store.exporter_claim("lf", "t1", 2000, 1000)
     assert (await store.exporter_claim("lf", "t2", 5000, 2000))[0] is False

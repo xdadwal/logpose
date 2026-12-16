@@ -301,6 +301,11 @@ async def test_purge_between_sends_no_repeat(db: Path, rec: Recorder) -> None:
         {"request_timeout": 0},
         {"max_traces": 0},
         {"deadline": 0},
+        {"request_timeout": None},
+        {"request_timeout": "10"},
+        {"deadline": float("inf")},
+        {"deadline": float("nan")},
+        {"drop_refused": "yes"},
     ],
 )
 async def test_invalid_arguments_raise(db: Path, rec: Recorder, kwargs: dict[str, Any]) -> None:
@@ -657,15 +662,44 @@ async def test_pending_refusal_not_dropped_when_call_stops_for_other_reason(
     assert result.cursor is None
 
 
-async def test_max_traces_counts_pending_refusals(db: Path, rec: Recorder) -> None:
+async def test_max_traces_does_not_count_held_back_refusals(db: Path, rec: Recorder) -> None:
     await _roots(3)
     rec.handler = _refusing(_tid(1))
     result = await send_traces(URL, batch_traces=1, max_traces=1)
-    assert result.dropped == 0
+    assert result.dropped == 1
+    assert result.sent == 1
+    assert result.cursor == (await _root_seqs())[1]
+    assert result.error is None
+    assert len(rec.requests) == 2
+
+
+async def test_drop_refused_drops_without_a_later_accept(db: Path, rec: Recorder) -> None:
+    await _roots(12)
+    rec.handler = lambda request: httpx.Response(413)
+    result = await send_traces(URL, batch_traces=1, drop_refused=True)
     assert result.sent == 0
+    assert result.dropped == 12
+    assert result.error is None
+    assert result.caught_up is True
+    assert result.cursor == (await _root_seqs())[-1]
+
+
+async def test_drop_refused_keeps_sending_after_a_drop(db: Path, rec: Recorder) -> None:
+    await _roots(3)
+    rec.handler = _refusing(_tid(2), status=400)
+    result = await send_traces(URL, drop_refused=True)
+    assert result.sent == 2
+    assert result.dropped == 1
+    assert result.error is None
+    assert result.cursor == (await _root_seqs())[-1]
+
+
+async def test_drop_refused_off_by_default_holds_back(db: Path, rec: Recorder) -> None:
+    await _roots(2)
+    rec.handler = lambda request: httpx.Response(413)
+    result = await send_traces(URL, batch_traces=1)
+    assert result.dropped == 0
     assert result.cursor is None
-    assert result.caught_up is False
-    assert len(rec.requests) == 1
 
 
 def _spans_of(request: httpx.Request) -> list[dict[str, Any]]:
@@ -811,6 +845,123 @@ async def test_cancelled_send_releases_lock(db: Path, rec: Recorder) -> None:
         await task
     store = await manager.get_store()
     assert (await store.exporter_claim("n", "new", 2**62, 0))[0] is True
+
+
+async def test_cancel_during_claim_releases_lock(
+    db: Path, rec: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _roots(1)
+    store = await manager.get_store()
+    real_claim = store.exporter_claim
+
+    async def claim_then_cancelled(*args: Any) -> tuple[bool, int | None]:
+        # The claim commits, then the cancellation reaches the caller.
+        await real_claim(*args)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(store, "exporter_claim", claim_then_cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await send_traces(URL, name="n")
+    assert rec.requests == []
+    assert (await real_claim("n", "new", 2**62, 0))[0] is True
+
+
+# --- lock expiry and renewal, as send_traces writes them --------------------
+
+
+@dataclass
+class WallClock:
+    ms: int = 1_000_000
+
+
+@pytest.fixture
+def wall(monkeypatch: pytest.MonkeyPatch) -> WallClock:
+    w = WallClock()
+    monkeypatch.setattr(send, "_now_ms", lambda: w.ms)
+    return w
+
+
+def _lock_expiry(db: Path, name: str = "default") -> int | None:
+    with sqlite3.connect(db) as conn:
+        row = conn.execute(
+            "SELECT lock_expires_at FROM logpose_exporters WHERE name = ?", (name,)
+        ).fetchone()
+    return None if row is None else row[0]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "ttl_ms"),
+    [
+        ({}, 70_000),
+        ({"deadline": 120, "request_timeout": 5}, 125_000),
+        ({"deadline": 10}, 70_000),
+        ({"deadline": None}, 610_000),
+        ({"deadline": None, "request_timeout": 900}, 1_500_000),
+    ],
+)
+async def test_lock_ttl_written_by_send(
+    db: Path, rec: Recorder, wall: WallClock, kwargs: dict[str, Any], ttl_ms: int
+) -> None:
+    await _roots(1)
+    seen: list[int | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(_lock_expiry(db))
+        return httpx.Response(200)
+
+    rec.handler = handler
+    await send_traces(URL, **kwargs)
+    assert seen == [wall.ms + ttl_ms]
+    assert _lock_expiry(db) is None
+
+
+async def test_lock_renewed_before_each_attempt(db: Path, rec: Recorder, wall: WallClock) -> None:
+    await _roots(1)
+    seen: list[int | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(_lock_expiry(db))
+        wall.ms += 50_000
+        return httpx.Response(503 if len(seen) == 1 else 200)
+
+    rec.handler = handler
+    result = await send_traces(URL)
+    assert result.sent == 1
+    assert seen == [1_000_000 + 70_000, 1_050_000 + 70_000]
+
+
+@pytest.mark.parametrize(("later_ms", "skipped"), [(70_000, True), (70_001, False)])
+async def test_concurrent_call_skipped_until_lock_expires(
+    db: Path, rec: Recorder, wall: WallClock, later_ms: int, skipped: bool
+) -> None:
+    await _roots(1)
+    inner: list[send.SendResult] = []
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            wall.ms += later_ms
+            inner.append(await send_traces(URL))
+        return httpx.Response(200)
+
+    rec.handler = handler
+    outer = await send_traces(URL)
+    assert inner[0].skipped is skipped
+    if skipped:
+        assert outer.sent == 1
+    else:
+        assert outer.error == "lock lost"
+
+
+def test_real_client_does_not_follow_redirects() -> None:
+    client = send._make_client(7.0)
+    try:
+        assert client.follow_redirects is False
+        assert client.timeout == httpx.Timeout(7.0)
+    finally:
+        asyncio.run(client.aclose())
 
 
 async def test_partial_success_counts_and_advances(
