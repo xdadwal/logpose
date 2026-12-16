@@ -50,17 +50,17 @@ Python 3.10 or newer is required. The project is not published on PyPI yet, so
 install a tagged release from GitHub:
 
 ```bash
-uv add "logpose @ git+https://github.com/xdadwal/logpose.git@v0.2.0"
+uv add "logpose @ git+https://github.com/xdadwal/logpose.git@v0.3.0"
 ```
 
 or:
 
 ```bash
-python -m pip install "logpose @ git+https://github.com/xdadwal/logpose.git@v0.2.0"
+python -m pip install "logpose @ git+https://github.com/xdadwal/logpose.git@v0.3.0"
 ```
 
 Each [GitHub release](https://github.com/xdadwal/logpose/releases) also has a
-wheel attached, which pip can install from its URL. Drop the `@v0.2.0` to track
+wheel attached, which pip can install from its URL. Drop the `@v0.3.0` to track
 `master` instead.
 
 > The `logpose` name on PyPI currently belongs to an unrelated project. Until a
